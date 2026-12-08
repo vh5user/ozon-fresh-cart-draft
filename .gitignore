@@ -1,0 +1,36 @@
+# Табличные данные (локально, вне Git)
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+!data/processed/personas_presets.json
+
+# Тяжелые файлы данных и архивы
+*.csv
+*.parquet
+*.feather
+*.h5
+*.zip
+*.tar.gz
+*.rar
+
+# Веса обученных моделей
+*.pkl
+*.joblib
+*.cbm
+*.bin
+*.onnx
+
+# Окружение Python и кэш
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.env
+
+# Служебные файлы IDE и ОС
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
