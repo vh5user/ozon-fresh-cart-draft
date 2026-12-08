@@ -36,7 +36,7 @@ class CartRanker:
         sizing_strategy: str = "dynamic_utility",
         fixed_k: int = 6,
         prob_threshold: float = 0.35,
-        utility_threshold: float = 0.28,
+        utility_threshold: float = 0.34,
         min_k: int = 1,
         max_k: int = 12,
         random_state: int = 42,
@@ -140,15 +140,14 @@ class CartRanker:
         elif self.sizing_strategy == "dynamic_utility":
             if "feat_user_avg_cart_size" in df.columns:
                 user_cap = np.clip(
-                    np.ceil(df["feat_user_avg_cart_size"].fillna(self.fixed_k) * 1.35),
+                    np.round(df["feat_user_avg_cart_size"].fillna(self.fixed_k) * 1.15),
                     self.min_k,
                     self.max_k,
                 )
             else:
                 user_cap = self.max_k
             selected = (df["pred_prob"] >= self.utility_threshold) & (df["rank"] <= user_cap)
-            # Гарантируем минимум min_k товар для сохранения охвата при ненулевом скоре лидера
-            top_fallback = (df["rank"] <= self.min_k) & (df["pred_prob"] >= 0.15)
+            top_fallback = (df["rank"] <= self.min_k) & (df["pred_prob"] >= 0.20)
             selected = selected | top_fallback
         else:
             raise ValueError(f"Неизвестная стратегия размера черновика: '{self.sizing_strategy}'.")
@@ -189,16 +188,7 @@ def evaluate_predictions(
     predictions_df: pd.DataFrame,
     actual_targets_df: pd.DataFrame,
 ) -> dict[str, float]:
-    """
-    Векторизованный расчет продуктовых метрик качества черновика корзины:
-      - acceptance_rate: доля востребованных товаров среди предложенных в черновике.
-      - rejection_rate: доля лишних товаров в черновике (1 - acceptance_rate).
-      - utility_size: среднее число угаданных товаров на сессию.
-      - recall: доля товаров реальной корзины, закрытая черновиком.
-      - user_coverage: доля сессий с непустым черновиком.
-      - mean_draft_size: средний размер предложенного черновика.
-      - net_saved_actions: среднее число сэкономленных действий (3 * угаданные - 1 * лишние).
-    """
+    """Векторизованный расчет продуктовых метрик качества черновика корзины."""
     validate_contract(predictions_df, "ranked_predictions_df")
     validate_contract(actual_targets_df, "session_targets")
 
@@ -264,20 +254,3 @@ def evaluate_predictions(
         "mean_draft_size": round(float(stats["draft_size"].mean()), 4),
         "net_saved_actions": round(float(stats["saved_actions"].mean()), 4),
     }
-
-
-if __name__ == "__main__":
-    train_df, test_df, test_targets = generate_synthetic_benchmark()
-    for m_type, s_strat, label in [
-        ("last_cart", "fixed_k", "Этап 1: Повтор прошлой корзины (K=6)"),
-        ("time_decay", "fixed_k", "Этап 2: Частотная Time-Decay (K=6)"),
-        ("ml_boosting", "fixed_k", "Этап 3: ML Бустинг на циклах (K=6)"),
-        ("ml_boosting", "dynamic_utility", "Этап 4: ML Бустинг + Динамический размер"),
-    ]:
-        ranker = CartRanker(model_type=m_type, sizing_strategy=s_strat, fixed_k=6).fit(train_df)
-        preds = ranker.predict_and_size(test_df)
-        m = evaluate_predictions(preds, test_targets)
-        print(
-            f"{label:<44} | Acc: {m['acceptance_rate']:.2%} | Rej: {m['rejection_rate']:.2%} "
-            f"| Utility: {m['utility_size']:.2f} | Recall: {m['recall']:.2%} | SavedClicks: {m['net_saved_actions']:.2f}"
-        )

@@ -20,11 +20,11 @@
   "stage_3_ml_cycles_user_coverage": 1.0,
   "stage_3_ml_cycles_mean_draft_size": 6.0,
   "stage_3_ml_cycles_net_saved_actions": 5.4364,
-  "stage_4_ml_dynamic_acceptance_rate": 0.469,
-  "stage_4_ml_dynamic_rejection_rate": 0.531,
-  "stage_4_ml_dynamic_utility_size": 2.7636,
-  "stage_4_ml_dynamic_recall": 0.585,
-  "stage_4_ml_dynamic_user_coverage": 1.0,
-  "stage_4_ml_dynamic_mean_draft_size": 5.0818,
-  "stage_4_ml_dynamic_net_saved_actions": 5.9727
+  "stage_4_ml_dynamic_acceptance_rate": 0.5132,
+  "stage_4_ml_dynamic_rejection_rate": 0.4868,
+  "stage_4_ml_dynamic_utility_size": 2.3818,
+  "stage_4_ml_dynamic_recall": 0.5059,
+  "stage_4_ml_dynamic_user_coverage": 0.9864,
+  "stage_4_ml_dynamic_mean_draft_size": 4.0091,
+  "stage_4_ml_dynamic_net_saved_actions": 5.5182
 }
