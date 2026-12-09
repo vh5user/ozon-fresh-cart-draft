@@ -1,0 +1,18 @@
+{
+  "draft_cards": 3,
+  "explore_cards": 2,
+  "personas_http_status": 200,
+  "profiles_are_synthetic": 1,
+  "loaded_profiles": 3,
+  "loaded_visits": 8,
+  "screenshot_viewport_width": 1600,
+  "screenshot_viewport_height": 1280,
+  "screenshot_scale": 2,
+  "browser_javascript_errors": 0,
+  "tests_run": 17,
+  "tests_passed": 17,
+  "tests_failed": 0,
+  "tests_skipped": 0,
+  "tested_viewport_count": 4,
+  "used_u5_demo_server": 1
+}
