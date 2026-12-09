@@ -1,0 +1,16 @@
+{
+  "sessions": 200,
+  "candidates": 3691,
+  "draft_total": 1200,
+  "draft_reason_search": 0,
+  "draft_reason_cycle": 250,
+  "draft_reason_habit": 950,
+  "draft_reason_popular": 0,
+  "draft_reason_model_score": 0,
+  "explore_total": 2491,
+  "explore_reason_search": 0,
+  "explore_reason_cycle": 276,
+  "explore_reason_habit": 1291,
+  "explore_reason_popular": 924,
+  "explore_reason_model_score": 0
+}
