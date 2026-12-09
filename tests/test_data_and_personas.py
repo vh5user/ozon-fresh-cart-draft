@@ -1,0 +1,161 @@
+"""Проверки очистки, временных границ, профилей и поиска U1."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from src.data_and_personas import (
+    ACTIONS, CatalogSearcher, build_tables, clean_events, inspect_raw_data,
+    load_raw_data, run_data_pipeline, select_personas, sessionize_events,
+)
+
+
+def raw_events(rows: list[tuple]) -> pd.DataFrame:
+    """Создает сырые события контрольного примера."""
+    result = pd.DataFrame(rows, columns=["user_id", "timestamp", "action_type", "item_id"])
+    result["search_query"] = None
+    return result
+
+
+def profile_fixture() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Четыре разных паттерна в прошлом и независимые будущие визиты."""
+    sessions, targets = [], []
+    for user, days in [(1, [1, 8, 15, 22, 29]), (2, [1, 4, 10, 12, 29]),
+                       (3, [2, 5, 15, 24]), (4, [3, 10])]:
+        for index, day in enumerate(days + [40, 55]):
+            session_id = user * 100 + index
+            timestamp = pd.Timestamp("2024-03-01 12:00") + pd.Timedelta(days=day)
+            sessions.append((session_id, user, timestamp, "train" if day < 31 else "val" if day < 50 else "test"))
+            items = [user * 10, user * 10 + 1] if user != 3 else [30 + index]
+            for sku in items:
+                targets.append((session_id, user, sku, 1))
+    meta = pd.DataFrame(sessions, columns=["session_id", "user_client_id", "session_start_ts", "split"])
+    target = pd.DataFrame(targets, columns=["session_id", "user_client_id", "sku", "target"]).astype({"target": "int8"})
+    catalog = pd.DataFrame({"sku": range(10, 50), "sku_name": [f"Товар {i}" for i in range(10, 50)], "category": "Продукты"})
+    return meta, target, catalog
+
+
+class DataTests(unittest.TestCase):
+    def test_cleaning_preserves_search_unknown_sku_and_repeated_events(self) -> None:
+        raw = raw_events([(17, "2024-03-01 10:00", "search", None),
+                          (17, "2024-03-01T13:00:00+03:00", "to_cart", 999),
+                          (17, "2024-03-01T13:00:00+03:00", "to_cart", 999),
+                          (17, "bad", "view", 10), (None, "2024-03-01", "view", 10),
+                          (17, "2024-03-01", "to_cart", 1.5), (17, "2024-03-01", "other", 10),
+                          (-1, "2024-03-01", "view", 10), (1.5, "2024-03-01", "view", 10)])
+        events = clean_events(raw)
+        self.assertEqual(len(events), 3)
+        self.assertEqual(events.attrs["removed_invalid_rows"], 6)
+        self.assertTrue(events.search_query.isna().all())
+        self.assertTrue(pd.isna(events.sku.iloc[0]))
+        self.assertEqual(events.is_cart_add.tolist(), [0, 1, 1])
+        self.assertEqual(str(events.timestamp.dtype), "datetime64[ns]")
+        self.assertEqual(str(events.sku.dtype), "Int64")
+        self.assertEqual(events.timestamp.nunique(), 1)
+
+    def test_sessions_exact_threshold_midnight_and_user_boundary(self) -> None:
+        events = clean_events(raw_events([(17, "2024-03-01 23:30", "view", 10),
+                                         (17, "2024-03-02 00:30", "search", None),
+                                         (17, "2024-03-02 01:31", "to_cart", 10),
+                                         (18, "2024-03-01 23:30", "view", 10)]))
+        result = sessionize_events(events.sample(frac=1, random_state=1))
+        self.assertEqual(result.session_id.tolist(), [1, 1, 2, 3])
+        for threshold in [0, -1, float("nan"), float("inf")]:
+            with self.assertRaises(ValueError):
+                sessionize_events(events, threshold)
+
+    def test_split_excludes_crossings_and_unfinished_sessions(self) -> None:
+        times = ["2024-03-01 00:30", "2024-03-01 12:00", "2024-03-02 23:10",
+                 "2024-03-03 00:05", "2024-03-03 12:00", "2024-03-03 23:30",
+                 "2024-03-04 12:00", "2024-03-04 23:30"]
+        events = clean_events(raw_events([(1, ts, "to_cart", 10) for ts in times]))
+        tables = build_tables(events, profile_fixture()[2], val_start="2024-03-03", test_start="2024-03-04",
+                              observation_start=pd.Timestamp("2024-03-01"), observation_end=pd.Timestamp("2024-03-05"))
+        meta = tables["sessions_meta"]
+        self.assertEqual(meta.split.tolist(), ["train", "val", "test"])
+        self.assertEqual(len(tables["session_targets"]), 3)
+        self.assertEqual(meta.attrs["excluded_boundary_sessions"], 4)
+        for split, bound in [("train", "2024-03-03"), ("val", "2024-03-04"), ("test", "2024-03-05")]:
+            end = tables["events_sessionized"].loc[lambda e: e.session_id.isin(meta.loc[meta.split.eq(split), "session_id"]), "timestamp"].max()
+            self.assertLess(end + pd.Timedelta(hours=1), pd.Timestamp(bound))
+
+    def test_profiles_are_real_chronological_and_not_selected_by_future(self) -> None:
+        meta, targets, catalog = profile_fixture()
+        original = select_personas(meta, targets, catalog)
+        self.assertEqual(len(original), 4)
+        self.assertEqual(len({p["user_client_id"] for p in original}), 4)
+        later = targets.session_id.isin(meta.loc[meta.split.ne("train"), "session_id"])
+        changed = targets.copy()
+        changed.loc[later, "sku"] = 9999
+        altered = select_personas(meta, changed, catalog)
+        self.assertEqual([(p["persona_id"], p["title"], p["description"]) for p in original],
+                         [(p["persona_id"], p["title"], p["description"]) for p in altered])
+        for persona in original:
+            dates = [pd.Timestamp(v["timestamp"]) for v in persona["visits"]]
+            self.assertEqual(dates, sorted(dates))
+            self.assertEqual(persona["visits"][0]["days_since_prev"], 0)
+            self.assertTrue(all(v["days_since_prev"] > 0 for v in persona["visits"][1:]))
+            rows = meta.loc[meta.user_client_id.eq(persona["user_client_id"])].sort_values("session_start_ts")
+            for visit, session_id in zip(persona["visits"], rows.session_id):
+                actual = set(targets.loc[targets.session_id.eq(session_id), "sku"])
+                self.assertEqual({i["sku"] for i in visit["items"]}, actual)
+                self.assertTrue(all(i["qty"] == 1 for i in visit["items"]))
+        json.dumps(original, allow_nan=False)
+        with self.assertRaises(ValueError):
+            select_personas(meta.head(1), targets.head(1), catalog)
+
+    def test_search_normalization_literal_queries_and_stable_order(self) -> None:
+        catalog = pd.DataFrame({"sku": [3, 2, 1], "sku_name": ["Молоко 2%", "Молоко 3%", "Мёд [цветочный]"],
+                                "category": ["Молочное", "Молочное", "Мёд"], "brand": ["Ферма", "Ферма", "Пасека"]})
+        search = CatalogSearcher(catalog)
+        self.assertEqual([r["sku"] for r in search.search("  МОЛОКО   ферма ")], [2, 3])
+        self.assertEqual(search.search("мед [")[0]["sku"], 1)
+        self.assertEqual(search.search("3")[0]["sku"], 3)
+        self.assertEqual(len(search.search("молоко", 1)), 1)
+        self.assertEqual(search.search(""), [])
+        self.assertEqual(search.search("молоко", 0), [])
+        self.assertEqual(search.search("несуществующий"), [])
+        json.dumps(search.search("молоко"), allow_nan=False)
+        with self.assertRaises(ValueError):
+            search.search("молоко", -1)
+
+    def test_end_to_end_parquet_and_inventory(self) -> None:
+        meta, targets, catalog = profile_fixture()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            raw, processed = root / "raw", root / "processed"
+            (raw / "product_information").mkdir(parents=True)
+            catalog.rename(columns={"sku": "item_id", "sku_name": "name", "category": "category_name"}).to_parquet(raw / "product_information/part.parquet")
+            joined = targets.merge(meta, on=["session_id", "user_client_id"])
+            for day in pd.date_range("2024-03-01", "2024-04-30"):
+                subset = joined.loc[joined.session_start_ts.dt.normalize().eq(day)]
+                for action in ACTIONS:
+                    directory = raw / f"user_actions_3_months/date={day.date()}/action_type={action}"
+                    directory.mkdir(parents=True)
+                    rows = [(int(r.user_client_id), r.session_start_ts, action, int(r.sku)) for r in subset.itertuples()] if action == "to_cart" else []
+                    frame = raw_events(rows).astype({"user_id": "Int64", "item_id": "Int64", "timestamp": "datetime64[ns]", "action_type": "string", "search_query": "string"})
+                    frame.to_parquet(directory / "part.parquet", index=False)
+            run_data_pipeline(str(raw), str(processed), val_start="2024-04-01", test_start="2024-04-20")
+            self.assertEqual(len(list(processed.glob("*.parquet"))), 4)
+            events = pd.read_parquet(processed / "events_sessionized.parquet")
+            actual = pd.read_parquet(processed / "session_targets.parquet")
+            self.assertEqual(str(events.is_cart_add.dtype), "int8")
+            self.assertEqual(str(actual.target.dtype), "int8")
+            self.assertEqual(str(actual.sku.dtype), "int64")
+            self.assertEqual(len(json.loads((processed / "personas_presets.json").read_text())), 4)
+            sampled, _, _ = load_raw_data(raw, sample_mod=2, sample_rem=1)
+            self.assertEqual(set(sampled.user_client_id), {1, 3})
+            with self.assertRaises(ValueError):
+                load_raw_data(raw, sample_mod=0)
+            missing = raw / "user_actions_3_months/date=2024-03-01/action_type=search/part.parquet"
+            missing.unlink()
+            with self.assertRaises(ValueError):
+                inspect_raw_data(raw)
+
+
+if __name__ == "__main__":
+    unittest.main()
