@@ -1,5 +1,3 @@
-"""Локальный сервер веб-стенда и профилей поведения."""
-
 import json
 import re
 from datetime import datetime
