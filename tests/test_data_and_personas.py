@@ -10,7 +10,7 @@ import pandas as pd
 
 from src.data_and_personas import (
     ACTIONS, CatalogSearcher, build_tables, clean_events, inspect_raw_data,
-    load_raw_data, run_data_pipeline, select_personas, sessionize_events,
+    load_raw_data, run_data_pipeline, select_personas, sessionize_events, regular_cycles,
 )
 
 
@@ -107,6 +107,14 @@ class DataTests(unittest.TestCase):
         json.dumps(original, allow_nan=False)
         with self.assertRaises(ValueError):
             select_personas(meta.head(1), targets.head(1), catalog)
+
+    def test_cycles_require_sustained_recent_history(self) -> None:
+        history = []
+        for user, days in [(1, [44, 47, 50, 53, 56]), (2, [28, 35, 42, 49, 56]),
+                           (3, [0, 7, 14, 21, 28])]:
+            history.extend((user, 100, pd.Timestamp("2024-03-01") + pd.Timedelta(days=day)) for day in days)
+        frame = pd.DataFrame(history, columns=["user_client_id", "sku", "session_start_ts"])
+        self.assertEqual(regular_cycles(frame).index.tolist(), [(2, 100)])
 
     def test_search_normalization_literal_queries_and_stable_order(self) -> None:
         catalog = pd.DataFrame({"sku": [3, 2, 1], "sku_name": ["Молоко 2%", "Молоко 3%", "Мёд [цветочный]"],

@@ -136,6 +136,26 @@ def build_tables(
     return tables
 
 
+
+def regular_cycles(history: pd.DataFrame) -> pd.DataFrame:
+    """Ищет повторяющиеся SKU: >=4 интервала, >=21 дня истории, недавнее добавление.
+
+    Передавать только обучающую историю. Последнее добавление должно быть не старше
+    двух медианных интервалов к концу доступного обучающего периода.
+    """
+    history = history.sort_values(["user_client_id", "session_start_ts", "sku"])
+    keys = ["user_client_id", "sku"]
+    groups = history.groupby(keys)["session_start_ts"]
+    intervals = groups.diff().dt.total_seconds().div(86400)
+    cycles = history.assign(interval=intervals).groupby(keys)["interval"].agg(["count", "median", "mean", "std"])
+    cycles["cv"] = cycles["std"] / cycles["mean"]
+    cycles["span_days"] = (groups.max() - groups.min()).dt.total_seconds().div(86400)
+    cycles["age_days"] = (history["session_start_ts"].max() - groups.max()).dt.total_seconds().div(86400)
+    keep = cycles["count"].ge(4) & cycles["median"].between(3, 21) & cycles["cv"].le(.5)
+    keep &= cycles["span_days"].ge(21) & cycles["age_days"].le(2 * cycles["median"])
+    return cycles.loc[keep].sort_values(["cv", "count"], ascending=[True, False], kind="stable")
+
+
 def select_personas(
     sessions: pd.DataFrame, targets: pd.DataFrame, catalog: pd.DataFrame, count: int = 4,
 ) -> list[dict]:
@@ -149,19 +169,18 @@ def select_personas(
     carts = targets.merge(sessions, on=KEYS, validate="many_to_one")
     train = carts.loc[carts["split"].eq("train")].sort_values(["user_client_id", "session_start_ts", "sku"])
     visits = train.groupby("user_client_id")["session_id"].nunique()
+    times = train.groupby("user_client_id")["session_start_ts"]
+    span = (times.max() - times.min()).dt.total_seconds().div(86400)
     frequency = train.groupby(["user_client_id", "sku"]).size().rename("count").reset_index()
     frequency["share"] = frequency["count"] / frequency["user_client_id"].map(visits)
     core = frequency.loc[frequency["share"].ge(.5)].groupby("user_client_id").size()
-    core = core.loc[core.index.map(visits).to_numpy() >= 5].sort_values(ascending=False, kind="stable")
-    intervals = train.groupby(["user_client_id", "sku"])["session_start_ts"].diff().dt.total_seconds().div(86400)
-    cycles = train.assign(interval=intervals).groupby(["user_client_id", "sku"])["interval"].agg(["count", "median", "mean", "std"])
-    cycles["cv"] = cycles["std"] / cycles["mean"]
-    cycles = cycles.loc[cycles["count"].ge(3) & cycles["median"].between(3, 21) & cycles["cv"].le(.5)]
-    cycles = cycles.sort_values(["cv", "count"], ascending=[True, False], kind="stable")
+    core = core.loc[(core.index.map(visits).to_numpy() >= 5) & (core.index.map(span).to_numpy() >= 14)].sort_values(ascending=False, kind="stable")
+    cycles = regular_cycles(train)
     categories = train.merge(catalog[["sku", "category"]], on="sku", how="left", validate="many_to_one")
     category_counts = categories.groupby(["user_client_id", "category"]).size()
     category_share = category_counts / train.groupby("user_client_id").size().reindex(category_counts.index, level=0)
-    category_share = category_share.loc[category_share.index.get_level_values(0).map(visits).to_numpy() >= 4]
+    users = category_share.index.get_level_values(0)
+    category_share = category_share.loc[(users.map(visits).to_numpy() >= 4) & (users.map(span).to_numpy() >= 14)]
     category_share = category_share.loc[category_share.ge(.6)].sort_values(ascending=False, kind="stable")
     choices: list[tuple[int, str, str]] = []
 
@@ -171,7 +190,7 @@ def select_personas(
 
     for row in cycles.head(100).itertuples():
         user, sku = row.Index
-        add_choice(user, "Регулярное повторение товара", f"На train SKU {sku}: медиана интервала {row.median:.1f} дня, CV {row.cv:.2f}.")
+        add_choice(user, "Регулярное повторение товара", f"На train SKU {sku}: {int(row.count) + 1} добавлений за {row.span_days:.0f} дней, медиана интервала {row.median:.1f} дня, CV {row.cv:.2f}.")
         if choices:
             break
     for user, size in core.items():
