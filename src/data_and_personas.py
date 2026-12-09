@@ -1,0 +1,292 @@
+"""U1: очистка логов, временные выборки, реальные профили и поиск по SKU."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+
+from src.contracts import validate_contract
+
+ACTIONS = {"click", "favorite", "search", "to_cart", "view"}
+EVENT_COLUMNS = ["user_client_id", "timestamp", "action_family", "action_type", "search_query", "sku", "is_cart_add"]
+KEYS = ["session_id", "user_client_id"]
+
+
+def inspect_raw_data(raw_data_dir: str | Path) -> pd.DataFrame:
+    """Проверяет схемы, наличие пяти действий на каждой дате и непрерывность дат."""
+    files = sorted((Path(raw_data_dir) / "user_actions_3_months").glob("date=*/action_type=*/*.parquet"))
+    if not files:
+        raise FileNotFoundError(f"Нет логов событий в {raw_data_dir}")
+    records = []
+    for path in files:
+        with pq.ParquetFile(path) as parquet:
+            required = {"user_id", "timestamp", "action_type", "search_query", "item_id"}
+            if not required.issubset(parquet.schema_arrow.names):
+                raise ValueError(f"Неполная схема событий: {path}")
+            records.append({"path": path, "date": pd.Timestamp(path.parent.parent.name[5:]),
+                            "action": path.parent.name[12:], "rows": parquet.metadata.num_rows})
+    inventory = pd.DataFrame(records)
+    coverage = inventory.groupby("date")["action"].agg(set)
+    if not coverage.map(lambda actions: actions == ACTIONS).all():
+        raise ValueError("Не на каждой дате есть все пять типов событий.")
+    if not coverage.index.equals(pd.date_range(coverage.index.min(), coverage.index.max())):
+        raise ValueError("В выгрузке пропущены даты: нельзя считать их отсутствием активности.")
+    return inventory
+
+
+def clean_events(raw: pd.DataFrame) -> pd.DataFrame:
+    """Нормализует события; сохраняет поиски без SKU и товары вне справочника."""
+    events = raw.rename(columns={"user_id": "user_client_id", "item_id": "sku"}).copy()
+    for column in ("user_client_id", "sku"):
+        values = pd.to_numeric(events[column], errors="coerce")
+        events[column] = values.where(values.gt(0) & values.mod(1).eq(0)).astype("Int64")
+    events["timestamp"] = pd.to_datetime(events["timestamp"], errors="coerce", utc=True, format="mixed").dt.tz_localize(None).astype("datetime64[ns]")
+    valid = events["user_client_id"].notna() & events["timestamp"].notna() & events["action_type"].isin(ACTIONS)
+    valid &= events["action_type"].ne("to_cart") | events["sku"].notna()
+    removed = int((~valid).sum())
+    events = events.loc[valid].astype({"user_client_id": "int64", "action_type": "string", "search_query": "string"})
+    events["action_family"] = events["action_type"]  # В исходной выгрузке отдельного семейства нет.
+    events["is_cart_add"] = events["action_type"].eq("to_cart").astype("int8")
+    events = events[EVENT_COLUMNS].reset_index(drop=True)
+    events.attrs["removed_invalid_rows"] = removed
+    return events
+
+
+def load_raw_data(
+    raw_data_dir: str | Path, sample_mod: int = 1, sample_rem: int = 0,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Читает батчи; выбранная история целиком размещается в RAM. Возвращает также инвентарь файлов."""
+    if type(sample_mod) is not int or type(sample_rem) is not int or not 0 <= sample_rem < sample_mod:
+        raise ValueError("Нужно 0 <= sample_rem < sample_mod; параметры целые.")
+    root = Path(raw_data_dir)
+    inventory = inspect_raw_data(root)
+    chunks = []
+    sampled_rows = 0
+    invalid_rows = 0
+    for path in inventory["path"]:
+        with pq.ParquetFile(path) as parquet:
+            for batch in parquet.iter_batches(columns=["user_id", "timestamp", "action_type", "search_query", "item_id"], batch_size=250_000):
+                users = batch.column("user_id").to_numpy(zero_copy_only=False)
+                batch = batch.filter(users % sample_mod == sample_rem)
+                if batch.num_rows:
+                    sampled_rows += batch.num_rows
+                    chunk = clean_events(batch.to_pandas())
+                    invalid_rows += chunk.attrs["removed_invalid_rows"]
+                    chunks.append(chunk)
+    if not chunks:
+        raise ValueError("Выборка пользователей пуста.")
+    events = pd.concat(chunks, ignore_index=True)
+    events.attrs = {"sampled_raw_rows": sampled_rows, "removed_invalid_rows": invalid_rows}
+    catalog = pd.read_parquet(root / "product_information").rename(
+        columns={"item_id": "sku", "name": "sku_name", "category_name": "category"})
+    sku = pd.to_numeric(catalog["sku"], errors="coerce")
+    catalog = catalog.loc[sku.gt(0) & sku.mod(1).eq(0)].copy()
+    catalog["sku"] = sku.loc[catalog.index].astype("int64")
+    catalog = catalog.drop_duplicates("sku").sort_values("sku", ignore_index=True)
+    catalog["sku_name"] = catalog["sku_name"].astype("string").fillna("Товар " + catalog["sku"].astype(str))
+    catalog["category"] = catalog["category"].astype("string").fillna("Без категории")
+    validate_contract(catalog, "sku_catalog_clean")
+    return events, catalog, inventory
+
+
+def sessionize_events(events_df: pd.DataFrame, gap_minutes: float = 60) -> pd.DataFrame:
+    """Размечает визиты по паузе строго больше порога; ID уникальны внутри прогона."""
+    if not np.isfinite(gap_minutes) or gap_minutes <= 0:
+        raise ValueError("Порог сессии должен быть положительным конечным числом.")
+    events = events_df.sort_values(["user_client_id", "timestamp"], kind="stable", ignore_index=True).copy()
+    gap = events.groupby("user_client_id", sort=False)["timestamp"].diff()
+    events["session_id"] = (gap.isna() | gap.gt(pd.Timedelta(minutes=gap_minutes))).cumsum().astype("int64")
+    return events
+
+
+def build_tables(
+    events: pd.DataFrame, catalog: pd.DataFrame, *, val_start: str, test_start: str,
+    observation_start: pd.Timestamp, observation_end: pd.Timestamp, gap_minutes: float = 60,
+) -> dict[str, pd.DataFrame]:
+    """Делит целые визиты по времени, исключая неопределенные визиты у границ.
+
+    Train: начало < val_start, val: [val_start, test_start), test: >= test_start.
+    Предыдущий визит должен завершиться вместе с таймаутом до границы split.
+    Визиты в первом/последнем таймауте окна наблюдения тоже исключаются.
+    """
+    val_ts, test_ts = pd.Timestamp(val_start), pd.Timestamp(test_start)
+    if not observation_start < val_ts < test_ts < observation_end:
+        raise ValueError("Нужно observation_start < val_start < test_start < observation_end.")
+    events = sessionize_events(events, gap_minutes)
+    meta = events.groupby(KEYS, as_index=False).agg(
+        session_start_ts=("timestamp", "min"), session_end_ts=("timestamp", "max"))
+    meta["split"] = np.select([meta["session_start_ts"].lt(val_ts), meta["session_start_ts"].lt(test_ts)], ["train", "val"], default="test")
+    timeout = pd.Timedelta(minutes=gap_minutes)
+    deadline = meta["split"].map({"train": val_ts, "val": test_ts, "test": observation_end})
+    safe = meta["session_start_ts"].ge(observation_start + timeout) & (meta["session_end_ts"] + timeout).lt(deadline)
+    excluded = int((~safe).sum())
+    meta = meta.loc[safe, [*KEYS, "session_start_ts", "split"]].reset_index(drop=True)
+    events = events.loc[events["session_id"].isin(meta["session_id"])].reset_index(drop=True)
+    meta.attrs["excluded_boundary_sessions"] = excluded
+    targets = events.loc[events["is_cart_add"].eq(1), [*KEYS, "sku"]].drop_duplicates().astype({"sku": "int64"}).reset_index(drop=True)
+    targets["target"] = np.int8(1)
+    tables = {"events_sessionized": events, "sessions_meta": meta,
+              "session_targets": targets, "sku_catalog_clean": catalog}
+    for name, frame in tables.items():
+        validate_contract(frame, name)
+    return tables
+
+
+
+def regular_cycles(history: pd.DataFrame) -> pd.DataFrame:
+    """Ищет повторяющиеся SKU: >=4 интервала, >=21 дня истории, недавнее добавление.
+
+    Передавать только обучающую историю. Последнее добавление должно быть не старше
+    двух медианных интервалов к концу доступного обучающего периода.
+    """
+    history = history.sort_values(["user_client_id", "session_start_ts", "sku"])
+    keys = ["user_client_id", "sku"]
+    groups = history.groupby(keys)["session_start_ts"]
+    intervals = groups.diff().dt.total_seconds().div(86400)
+    cycles = history.assign(interval=intervals).groupby(keys)["interval"].agg(["count", "median", "mean", "std"])
+    cycles["cv"] = cycles["std"] / cycles["mean"]
+    cycles["span_days"] = (groups.max() - groups.min()).dt.total_seconds().div(86400)
+    cycles["age_days"] = (history["session_start_ts"].max() - groups.max()).dt.total_seconds().div(86400)
+    keep = cycles["count"].ge(4) & cycles["median"].between(3, 21) & cycles["cv"].le(.5)
+    keep &= cycles["span_days"].ge(21) & cycles["age_days"].le(2 * cycles["median"])
+    return cycles.loc[keep].sort_values(["cv", "count"], ascending=[True, False], kind="stable")
+
+
+def select_personas(
+    sessions: pd.DataFrame, targets: pd.DataFrame, catalog: pd.DataFrame, count: int = 4,
+) -> list[dict]:
+    """Выбирает 3–5 профилей только по train; visits содержит сценарий хронологического воспроизведения.
+
+    При прогнозе шага i сервер должен передавать только visits[:i-1]. Количество
+    единиц в логах неизвестно: qty=1 обозначает присутствие SKU, не объем покупки.
+    """
+    if type(count) is not int or not 3 <= count <= 5:
+        raise ValueError("Нужно от 3 до 5 профилей.")
+    carts = targets.merge(sessions, on=KEYS, validate="many_to_one")
+    train = carts.loc[carts["split"].eq("train")].sort_values(["user_client_id", "session_start_ts", "sku"])
+    visits = train.groupby("user_client_id")["session_id"].nunique()
+    times = train.groupby("user_client_id")["session_start_ts"]
+    span = (times.max() - times.min()).dt.total_seconds().div(86400)
+    frequency = train.groupby(["user_client_id", "sku"]).size().rename("count").reset_index()
+    frequency["share"] = frequency["count"] / frequency["user_client_id"].map(visits)
+    core = frequency.loc[frequency["share"].ge(.5)].groupby("user_client_id").size()
+    core = core.loc[(core.index.map(visits).to_numpy() >= 5) & (core.index.map(span).to_numpy() >= 14)].sort_values(ascending=False, kind="stable")
+    cycles = regular_cycles(train)
+    categories = train.merge(catalog[["sku", "category"]], on="sku", how="left", validate="many_to_one")
+    category_counts = categories.groupby(["user_client_id", "category"]).size()
+    category_share = category_counts / train.groupby("user_client_id").size().reindex(category_counts.index, level=0)
+    users = category_share.index.get_level_values(0)
+    category_share = category_share.loc[(users.map(visits).to_numpy() >= 4) & (users.map(span).to_numpy() >= 14)]
+    category_share = category_share.loc[category_share.ge(.6)].sort_values(ascending=False, kind="stable")
+    choices: list[tuple[int, str, str]] = []
+
+    def add_choice(user: int, title: str, description: str) -> None:
+        if user not in [entry[0] for entry in choices] and len(choices) < count:
+            choices.append((int(user), title, description))
+
+    for row in cycles.head(100).itertuples():
+        user, sku = row.Index
+        add_choice(user, "Регулярное повторение товара", f"На train SKU {sku}: {int(row.count) + 1} добавлений за {row.span_days:.0f} дней, медиана интервала {row.median:.1f} дня, CV {row.cv:.2f}.")
+        if choices:
+            break
+    for user, size in core.items():
+        if user not in [entry[0] for entry in choices]:
+            add_choice(user, "Устойчивое ядро корзины", f"На train {size} SKU встречаются минимум в половине из {visits[user]} корзин.")
+            break
+    for (user, category), share in category_share.items():
+        if user not in [entry[0] for entry in choices]:
+            add_choice(user, "Устойчивое предпочтение категории", f"На train категория «{category}» составляет {share:.0%} товарных позиций.")
+            break
+    for user in visits.loc[visits.between(2, 3)].index:
+        if user not in [entry[0] for entry in choices]:
+            add_choice(user, "Короткая наблюдаемая история", f"На train только {visits[user]} визита с добавлениями; профиль для демонстрации малого объема истории.")
+            break
+    for user, size in core.items():
+        add_choice(user, "Повторяющееся ядро корзины", f"На train {size} SKU встречаются минимум в половине из {visits[user]} корзин.")
+        if len(choices) == count:
+            break
+    if len(choices) < count:
+        raise ValueError(f"Для {count} реальных профилей недостаточно истории; найдено {len(choices)}.")
+    result = []
+    for user, title, description in choices:
+        user_sessions = sessions.loc[sessions["user_client_id"].eq(user)].sort_values("session_start_ts")
+        user_targets = targets.loc[targets["user_client_id"].eq(user)].groupby("session_id")["sku"].agg(list).to_dict()
+        profile_visits = []
+        previous = None
+        for index, row in enumerate(user_sessions.itertuples(index=False), 1):
+            current = row.session_start_ts
+            profile_visits.append({"visit_index": index, "timestamp": current.isoformat(),
+                                   "days_since_prev": 0 if previous is None else (current - previous).total_seconds() / 86400,
+                                   "items": [{"sku": int(sku), "qty": 1} for sku in sorted(user_targets.get(row.session_id, []))]})
+            previous = current
+        result.append({"persona_id": f"user_{user}", "title": title, "description": description,
+                       "user_client_id": user, "visits": profile_visits})
+    return result
+
+
+def save_artifacts(tables: dict[str, pd.DataFrame], personas: list[dict], processed_data_dir: str | Path) -> None:
+    """Сохраняет четыре Parquet-таблицы и JSON реальных профилей по п. 3.1."""
+    output = Path(processed_data_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    for name, frame in tables.items():
+        validate_contract(frame, name)
+        frame.to_parquet(output / f"{name}.parquet", index=False)
+    (output / "personas_presets.json").write_text(json.dumps(personas, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def run_data_pipeline(raw_data_dir: str, processed_data_dir: str, **kwargs) -> None:
+    """Полный ETL; kwargs: sample_mod/rem, gap_minutes, val_start, test_start, persona_count.
+
+    По умолчанию все пользователи, порог 60 мин, val с 2024-05-01, test с 2024-05-16.
+    Для локального запуска на группе пользователей: sample_mod=100, sample_rem=17.
+    """
+    allowed = {"sample_mod", "sample_rem", "gap_minutes", "val_start", "test_start", "persona_count"}
+    if kwargs.keys() - allowed:
+        raise TypeError(f"Неизвестные параметры: {sorted(kwargs.keys() - allowed)}")
+    events, catalog, inventory = load_raw_data(raw_data_dir, kwargs.get("sample_mod", 1), kwargs.get("sample_rem", 0))
+    tables = build_tables(events, catalog, val_start=kwargs.get("val_start", "2024-05-01"),
+                          test_start=kwargs.get("test_start", "2024-05-16"), gap_minutes=kwargs.get("gap_minutes", 60),
+                          observation_start=inventory["date"].min(), observation_end=inventory["date"].max() + pd.Timedelta(days=1))
+    personas = select_personas(tables["sessions_meta"], tables["session_targets"], catalog, kwargs.get("persona_count", 4))
+    save_artifacts(tables, personas, processed_data_dir)
+
+
+class CatalogSearcher:
+    """Базовый индекс нормализованных названий, категорий, брендов и SKU; все слова запроса обязательны."""
+
+    def __init__(self, catalog_df: pd.DataFrame) -> None:
+        """Проверяет каталог и один раз подготавливает поисковые строки."""
+        validate_contract(catalog_df, "sku_catalog_clean")
+        if catalog_df["sku"].isna().any() or catalog_df["sku"].duplicated().any():
+            raise ValueError("Каталог должен содержать уникальные непустые SKU.")
+        self.catalog = catalog_df.sort_values("sku", kind="stable", ignore_index=True).copy()
+        self.names = self._normalize(self.catalog["sku_name"])
+        columns = ["sku", "sku_name", "category"] + (["brand"] if "brand" in self.catalog else [])
+        text = self.catalog["sku"].astype("string")
+        for column in columns[1:]:
+            text = text.str.cat(self.catalog[column].astype("string").fillna(""), sep=" ")
+        self.index = self._normalize(text)
+
+    @staticmethod
+    def _normalize(values: pd.Series) -> pd.Series:
+        return values.astype("string").fillna("").str.casefold().str.replace("ё", "е", regex=False).str.replace(r"\s+", " ", regex=True).str.strip()
+
+    def search(self, query: str, limit: int = 20) -> list[dict]:
+        """Возвращает JSON-совместимые sku/sku_name/category; приоритет точному SKU и названию."""
+        if not isinstance(query, str) or type(limit) is not int or limit < 0:
+            raise ValueError("query должен быть строкой, limit — неотрицательным целым числом.")
+        text = self._normalize(pd.Series([query])).iloc[0]
+        if not text or limit == 0:
+            return []
+        match = pd.Series(True, index=self.catalog.index)
+        for word in text.split():
+            match &= self.index.str.contains(word, regex=False)
+        found = self.catalog.loc[match, ["sku", "sku_name", "category"]].copy()
+        found["priority"] = (found["sku"].astype(str).eq(text).astype(int) * 3
+                             + self.names.loc[match].eq(text).astype(int) * 2
+                             + self.names.loc[match].str.startswith(text).astype(int))
+        return found.sort_values(["priority", "sku"], ascending=[False, True]).head(limit).drop(columns="priority").to_dict("records")
