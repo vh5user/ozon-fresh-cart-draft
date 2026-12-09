@@ -1,0 +1,11 @@
+{
+  "recall_at_10_feature_store": 0.6128,
+  "recall_at_20_feature_store": 0.9001,
+  "recall_at_50_feature_store": 0.9367,
+  "recall_at_80_feature_store": 0.9686,
+  "recall_at_20_last_cart_only": 0.4449,
+  "recall_at_20_cold_only": 0.2392,
+  "conversion_recent_buy_pct": 12.32,
+  "conversion_peak_maturity_pct": 53.37,
+  "share_older_habit_hits_pct": 57.53
+}
