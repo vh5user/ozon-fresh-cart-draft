@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterator
 from numbers import Real
 from typing import Any
 
@@ -53,12 +53,8 @@ def _normalized(value: Any) -> str:
     return "" if pd.isna(value) else " ".join(str(value).casefold().split())
 
 
-def _duplicate_key(row: dict[Hashable, Any]) -> tuple[str, ...] | None:
-    """Дает общий ключ только товарам, которые можно считать заменами."""
-    category = _normalized(row["category"])
-    if _SUBSTITUTE_COLUMNS.isdisjoint(row):
-        return category, _normalized(row["sku_name"])
-
+def _substitute_attributes(row: dict[Hashable, Any]) -> tuple[str, str] | None:
+    """Возвращает признаки знакомого товара с низкой частотой совместных покупок."""
     if not row["selected_for_draft"]:
         return None
     for flag in (row["is_new_item"], row["is_new_item_feature"]):
@@ -72,7 +68,35 @@ def _duplicate_key(row: dict[Hashable, Any]) -> tuple[str, ...] | None:
     signature = _normalized(row.get("semantic_signature"))
     if not group and not signature:
         return None
-    return category, group, signature
+    return group, signature
+
+
+def _same_product(first: tuple[str, str], second: tuple[str, str]) -> bool:
+    """Нужно совпадение хотя бы по одному полю и ни одного противоречия."""
+    shared = [(a, b) for a, b in zip(first, second) if a and b]
+    return bool(shared) and all(a == b for a, b in shared)
+
+
+def _unique_items(items: pd.DataFrame) -> Iterator[dict[Hashable, Any]]:
+    """Сравнивает товар только с уже оставленными лидерами его категории."""
+    legacy = _SUBSTITUTE_COLUMNS.isdisjoint(items.columns)
+    seen_names: set[tuple[str, str]] = set()
+    leaders: dict[str, list[tuple[str, str]]] = {}
+    for row in items.to_dict(orient="records"):
+        category = _normalized(row["category"])
+        if legacy:
+            identity = category, _normalized(row["sku_name"])
+            if identity in seen_names:
+                continue
+            seen_names.add(identity)
+        else:
+            attributes = _substitute_attributes(row)
+            if attributes is not None:
+                previous = leaders.setdefault(category, [])
+                if any(_same_product(attributes, other) for other in previous):
+                    continue
+                previous.append(attributes)
+        yield row
 
 
 def _signal(value: Any) -> float:
@@ -152,14 +176,7 @@ class CartExplainer:
                 raise ValueError(f"В каталоге {column} должен содержать непустой текст.")
 
         items = items.sort_values(["selected_for_draft", "rank", "sku"], ascending=[False, True, True])
-        seen: set[tuple[str, ...]] = set()
-        for row in items.to_dict(orient="records"):
-            identity = _duplicate_key(row)
-            if identity is not None:
-                if identity in seen:
-                    continue
-                seen.add(identity)
-
+        for row in _unique_items(items):
             probability = float(row["pred_prob"])
             tag = _reason_tag(row)
             text = f"Шанс добавления в корзину составляет {probability:.0%}."

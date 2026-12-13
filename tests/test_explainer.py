@@ -57,6 +57,25 @@ class CartExplainerTest(unittest.TestCase):
                 result = self.explainer.format_cart_output(ranked.assign(rank=1), signals, catalog)
                 self.assertEqual([item["sku"] for item in result["draft"]], [101])
 
+    def test_requires_a_shared_semantic_value_without_conflicting_evidence(self) -> None:
+        ranked, features, catalog = self._milk_pair()
+        ranked["rank"] = [1, 2]
+        features["feat_u2s_category_cooccurrence"] = [0.0, 0.04]
+        for groups, signatures, expected in (
+            ([7, pd.NA], ["3.2", "3.2"], [101]),
+            ([pd.NA, 7], ["3.2", "3.2"], [101]),
+            ([7, 7], ["3.2", pd.NA], [101]),
+            ([7, 7], [pd.NA, "3.2"], [101]),
+            ([7, pd.NA], [pd.NA, "7"], [101, 102]),
+            ([7, 8], ["3.2", "3.2"], [101, 102]),
+            ([7, 7], ["3.2", "1.5"], [101, 102]),
+        ):
+            with self.subTest(groups=groups, signatures=signatures):
+                signals = features.assign(feat_sku_semantic_group=pd.Series(groups, dtype="Int32"))
+                products = catalog.assign(semantic_signature=pd.Series(signatures, dtype="string"))
+                result = self.explainer.format_cart_output(ranked, signals, products)
+                self.assertEqual([item["sku"] for item in result["draft"]], expected)
+
     def test_keeps_identically_named_items_without_evidence_of_substitution(self) -> None:
         ranked, features, catalog = self._milk_pair()
         catalog["sku_name"] = "Молоко"
