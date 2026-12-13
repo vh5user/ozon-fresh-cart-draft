@@ -122,17 +122,17 @@ def validate_api_session_response(payload: dict[str, Any]) -> bool:
 
 
 def generate_synthetic_benchmark(
-    n_train_sessions: int = 400,
-    n_test_sessions: int = 220,
+    n_train_sessions: int = 420,
+    n_test_sessions: int = 240,
     seed: int = 42,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Формирует контрольные выборки (train_features_df, test_features_df, test_targets_df)
-    по контрактам п. 3.1 и п. 3.2.
-    Включает эффекты Спринта 3:
-      1. Взаимозаменяемые субституты (например, 2 бренда яиц С0, которые пользователь чередует в разных визитах)
-         против комплементарных пар одной категории (например, свиной и говяжий фарш в одной корзине).
-      2. Сигналы неподтвержденного интереса (Exploration: просмотры карточек и поисковые запросы без прошлой покупки).
+    с эффектами Спринта 3:
+      1. Взаимозаменяемые субституты (2 бренда яиц С0 с близкими историческими признаками,
+         где без фильтрации оба попадают в черновик, хотя пользователь покупает только один).
+      2. Комплементарные товары одной категории (свиной и говяжий фарш, покупаемые вместе).
+      3. Сигналы неподтвержденного интереса (сильный интерес view+search против случайных одиночных просмотров).
     """
     rng = np.random.default_rng(seed)
 
@@ -143,49 +143,47 @@ def generate_synthetic_benchmark(
         for s_idx in range(start_idx, start_idx + n_sessions):
             session_id = f"sess_{s_idx:04d}"
             user_id = int((s_idx % 60) + 1000)
-            visit_scale = float(rng.choice([0.50, 1.0, 1.50], p=[0.30, 0.50, 0.20]))
-            avg_cart_size = round(4.8 * visit_scale, 2)
+            visit_scale = float(rng.choice([0.55, 1.0, 1.45], p=[0.30, 0.50, 0.20]))
+            avg_cart_size = round(5.2 * visit_scale, 2)
             is_weekend = int((s_idx % 7) in (5, 6))
-            n_cands = int(rng.integers(15, 24))
+            n_cands = int(rng.integers(16, 24))
 
-            # Моделируем 2 пары внутри сессии:
-            # Пара (c_idx 0 и 1) — взаимозаменяемые субституты (яйца С0 разных брендов: cooccurrence ~ 0.02, берут только один)
-            # Пара (c_idx 2 и 3) — комплементарные товары одной категории (два вида фарша: cooccurrence ~ 0.78, берут оба вместе)
-            sub_winner = int(rng.choice([0, 1]))
-            comp_active = bool(rng.random() < 0.62 * visit_scale)
+            comp_active = bool(rng.random() < 0.65 * visit_scale)
+            shared_egg_days = float(rng.integers(6, 9))
+            shared_meat_days = float(rng.integers(8, 12)) if comp_active else float(rng.integers(1, 3))
 
             for c_idx in range(n_cands):
                 sku = int(10000 + c_idx * 7 + (user_id % 13))
-                is_new = int(c_idx >= int(n_cands * 0.74))
+                is_new = int(c_idx >= int(n_cands * 0.72))
                 category_id = int(c_idx // 2)
 
                 if c_idx in (0, 1):
-                    # Субституты (2 бренда яиц С0): оба часто встречаются в истории, но никогда в одной корзине
+                    # Субституты (2 бренда яиц С0): оба имеют высокий скор в истории,
+                    # поэтому без фильтра субститутов (Этап 4) оба попадают в черновик, но покупается только один (c_idx == 0)
                     semantic_group = int(100 + (user_id % 13))
-                    cat_cooc = round(float(rng.uniform(0.0, 0.06)), 4)
-                    buy_rate = float(np.clip(rng.normal(0.66, 0.06), 0.50, 0.82))
+                    cat_cooc = round(float(rng.uniform(0.0, 0.05)), 4)
+                    buy_rate = 0.68 if c_idx == 0 else 0.64
                     avg_interval = 7.0
-                    days_since_last = float(rng.integers(6, 9))
-                    in_last_cart = int(c_idx == sub_winner)
+                    days_since_last = shared_egg_days
+                    in_last_cart = 1
                     time_decay = float(buy_rate * (0.5 ** (days_since_last / 14.0)))
                     maturity = round(days_since_last / avg_interval, 4)
                     view_cnt, search_hits, days_since_view = 1, 0, 6.0
                     source_habit, source_search, source_cold = 1, 0, 0
-                    # Истинная покупка: пользователь берет только ОДИН бренд яиц за визит
-                    true_prob = 0.84 if c_idx == sub_winner else 0.03
+                    true_prob = 0.86 if c_idx == 0 else 0.02
                 elif c_idx in (2, 3):
                     # Комплементы одной категории (свиной и говяжий фарш): разная семантика, высокая совместная покупка
                     semantic_group = int(200 + c_idx * 10 + (user_id % 13))
-                    cat_cooc = round(float(rng.uniform(0.68, 0.92)), 4)
-                    buy_rate = float(np.clip(rng.normal(0.58, 0.07), 0.42, 0.78))
+                    cat_cooc = round(float(rng.uniform(0.70, 0.92)), 4)
+                    buy_rate = 0.62 if c_idx == 2 else 0.59
                     avg_interval = 10.0
-                    days_since_last = float(rng.integers(8, 13)) if comp_active else float(rng.integers(1, 4))
+                    days_since_last = shared_meat_days
                     in_last_cart = int(not comp_active)
                     time_decay = float(buy_rate * (0.5 ** (days_since_last / 14.0)))
                     maturity = round(days_since_last / avg_interval, 4)
                     view_cnt, search_hits, days_since_view = 2, 0, 4.0
                     source_habit, source_search, source_cold = 1, 0, 0
-                    true_prob = 0.78 if comp_active else 0.08
+                    true_prob = 0.80 if comp_active else 0.06
                 elif is_new == 0:
                     semantic_group = int(300 + c_idx * 10 + (user_id % 13))
                     cat_cooc = round(float(rng.uniform(0.20, 0.55)), 4)
@@ -195,10 +193,10 @@ def generate_synthetic_benchmark(
                     in_last_cart = int((days_since_last <= 7.0) or (rng.random() < buy_rate * 0.55))
                     time_decay = float(buy_rate * (0.5 ** (days_since_last / 14.0)))
                     maturity = round(days_since_last / avg_interval, 4)
-                    view_cnt = int(rng.integers(0, 3))
-                    search_hits = int(rng.random() < 0.15)
-                    days_since_view = float(rng.integers(1, 14))
-                    source_habit, source_search, source_cold = 1, search_hits, 0
+                    view_cnt = int(rng.integers(0, 2))
+                    search_hits = 0
+                    days_since_view = float(rng.integers(3, 15))
+                    source_habit, source_search, source_cold = 1, 0, 0
 
                     if maturity < 0.45:
                         cycle_mult = 0.10
@@ -208,25 +206,36 @@ def generate_synthetic_benchmark(
                         cycle_mult = 0.70
                     true_prob = float(np.clip(buy_rate * cycle_mult * visit_scale, 0.01, 0.92))
                 else:
-                    # Новые товары (is_new_item = 1): либо пользователь присматривался (view/search), либо холодный фон
+                    # Новые товары (is_new_item = 1):
+                    # 1) Сильный интерес (много просмотров + поиск) -> высокая конверсия (~0.74)
+                    # 2) Слабый случайный просмотр (1-2 просмотра без поиска) -> низкая конверсия (~0.14),
+                    #    поэтому при слишком низком пороге tau < 0.45 они дают ложные срабатывания!
                     semantic_group = int(500 + c_idx * 10 + (user_id % 13))
                     cat_cooc = 0.30
                     buy_rate, avg_interval, days_since_last = 0.0, 14.0, 999.0
                     in_last_cart, time_decay, maturity = 0, 0.0, 0.0
 
-                    has_intent = bool((c_idx == int(n_cands * 0.74)) and (rng.random() < 0.68))
-                    if has_intent:
-                        view_cnt = int(rng.integers(3, 7))
+                    first_new_idx = int(n_cands * 0.72)
+                    if c_idx == first_new_idx and rng.random() < 0.75:
+                        # Сильный интерес
+                        view_cnt = int(rng.integers(4, 8))
                         search_hits = int(rng.integers(1, 3))
-                        days_since_view = float(rng.integers(1, 4))
+                        days_since_view = float(rng.integers(1, 3))
                         source_habit, source_search, source_cold = 0, 1, 0
-                        true_prob = float(np.clip(0.58 + 0.05 * view_cnt, 0.45, 0.86))
+                        true_prob = 0.74
+                    elif c_idx in (first_new_idx + 1, first_new_idx + 2):
+                        # Слабый случайный просмотр (шум при низком пороге tau < 0.48)
+                        view_cnt = int(rng.integers(2, 4))
+                        search_hits = 0
+                        days_since_view = float(rng.integers(3, 7))
+                        source_habit, source_search, source_cold = 0, 1, 0
+                        true_prob = 0.15
                     else:
-                        view_cnt = int(rng.random() < 0.20)
+                        view_cnt = 0
                         search_hits = 0
                         days_since_view = 30.0
                         source_habit, source_search, source_cold = 0, 0, 1
-                        true_prob = 0.04
+                        true_prob = 0.03
 
                 sku_pop = float(rng.uniform(0.05, 0.55))
                 raw_score = float(np.clip(0.5 + 0.5 * time_decay if is_new == 0 else 0.45 * sku_pop, 0.01, 0.99))

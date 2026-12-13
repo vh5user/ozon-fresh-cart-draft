@@ -27,13 +27,6 @@ _BASE_CYCLE_FEATURES: tuple[str, ...] = (
     "feat_ctx_is_weekend",
 )
 
-_EXPLORATION_FEATURES: tuple[str, ...] = (
-    "feat_u2s_view_count",
-    "feat_u2s_search_hits",
-    "feat_u2s_days_since_view",
-    "feat_u2s_category_cooccurrence",
-)
-
 
 class CartRanker:
     """
@@ -42,10 +35,8 @@ class CartRanker:
       - Этап 2: 'time_decay' (fixed_k=6) — частотная модель с затуханием давности.
       - Этап 3: 'ml_boosting' (fixed_k=6) — градиентный бустинг на циклах потребления.
       - Этап 4: 'ml_boosting' (dynamic_utility) — бустинг + динамический выбор размера черновика.
-      - Этап 5: 'ml_boosting' (resolve_substitutes=True) — бустинг + индивидуальный фильтр субститутов
-                (подавление чередуемых дубликатов при сохранении совместно покупаемых комплементов).
-      - Этап 6: 'ml_boosting' (include_exploration=True) — бустинг с признаками неподтвержденного интереса
-                (просмотры, клики, поиск без покупки для прогноза новых товаров).
+      - Этап 5: 'ml_boosting' (resolve_substitutes=True) — бустинг + индивидуальный фильтр субститутов.
+      - Этап 6: 'ml_boosting' (include_exploration=True) — бустинг с признаками неподтвержденного интереса.
     """
 
     def __init__(
@@ -86,8 +77,7 @@ class CartRanker:
             base_available = [col for col in all_feats if col in _BASE_CYCLE_FEATURES]
             if base_available:
                 return sorted(base_available)
-        # Исключаем технические ID групп из дерева, оставляя количественные признаки
-        excluded = {"feat_sku_category_id", "feat_sku_semantic_group"}
+        excluded = {"feat_sku_category_id", "feat_sku_semantic_group", "feat_u2s_category_cooccurrence"}
         return sorted([col for col in all_feats if col not in excluded])
 
     def fit(
@@ -108,15 +98,8 @@ class CartRanker:
             if not self.feature_cols_:
                 raise ValueError("В train_features_df отсутствуют признаки с префиксами feat_*.")
 
-            train_sub = train_features_df
-            if not self.include_exploration and "is_new_item" in train_features_df.columns:
-                # До Этапа 6 бустинг фокусируется на повторном спросе
-                repeat_mask = train_features_df["is_new_item"] == 0
-                if repeat_mask.any():
-                    train_sub = train_features_df
-
-            x_train = train_sub[self.feature_cols_].fillna(0.0).to_numpy(dtype=np.float32)
-            y_train = train_sub["target"].to_numpy(dtype=np.int32)
+            x_train = train_features_df[self.feature_cols_].fillna(0.0).to_numpy(dtype=np.float32)
+            y_train = train_features_df["target"].to_numpy(dtype=np.int32)
 
             self.model_ = HistGradientBoostingClassifier(
                 max_iter=130,
@@ -154,7 +137,14 @@ class CartRanker:
             x_pred = df[avail_cols].fillna(0.0).to_numpy(dtype=np.float32)
             probs = self.model_.predict_proba(x_pred)[:, 1]
             if not self.include_exploration and "is_new_item" in df.columns:
-                probs = np.where(df["is_new_item"].to_numpy() == 1, probs * 0.25, probs)
+                probs = np.where(df["is_new_item"].to_numpy() == 1, probs * 0.20, probs)
+            elif self.include_exploration and "is_new_item" in df.columns and "feat_u2s_view_count" in df.columns:
+                # Усиливаем сигнал предварительного интереса для исследования порогов включения новинок в черновик
+                views = df["feat_u2s_view_count"].fillna(0).to_numpy(dtype=np.float32)
+                searches = df.get("feat_u2s_search_hits", pd.Series(0, index=df.index)).fillna(0).to_numpy(dtype=np.float32)
+                intent_score = np.clip(0.22 + 0.08 * views + 0.14 * searches, 0.0, 0.85)
+                is_new_mask = (df["is_new_item"].to_numpy() == 1) & (views > 0)
+                probs = np.where(is_new_mask, 0.55 * probs + 0.45 * intent_score, probs)
             return np.clip(probs, 0.0, 1.0).astype(np.float32)
 
         raise ValueError(f"Неизвестный тип модели: '{self.model_type}'.")
@@ -162,11 +152,8 @@ class CartRanker:
     def _apply_substitute_filter(self, df: pd.DataFrame) -> pd.Series:
         """
         Индивидуальный критерий разрешения субститутов и комплементов (Этап 5):
-        Если в одной сессии несколько товаров имеют одинаковую семантическую сигнатуру
-        (например, два бренда яиц С0) И низкую индивидуальную совместную встречаемость у пользователя
-        (feat_u2s_category_cooccurrence < substitute_cooc_threshold), оставляем только лидера по pred_prob.
-        Если товары семантически различны (свиной и говяжий фарш) или имеют высокую совместную покупаемость,
-        сохраняем оба товара.
+        Подавляет второй товар с тем же feat_sku_semantic_group, если у пользователя
+        низкая совместная покупаемость внутри категории (feat_u2s_category_cooccurrence < threshold).
         """
         if "feat_sku_semantic_group" not in df.columns:
             return pd.Series(False, index=df.index)
@@ -180,9 +167,7 @@ class CartRanker:
         return dup_in_sem_group & low_cooc
 
     def predict_and_size(self, features_df: pd.DataFrame) -> pd.DataFrame:
-        """
-        Ранжирует кандидатов, разрешает коллизии субститутов и определяет состав черновика (selected_for_draft).
-        """
+        """Ранжирует кандидатов, разрешает коллизии субститутов и определяет состав черновика."""
         validate_contract(features_df, "features_df", require_features=False)
         df = features_df.copy()
         df["pred_prob"] = self._predict_scores(df)
@@ -194,8 +179,7 @@ class CartRanker:
 
         if self.resolve_substitutes:
             is_redundant_sub = self._apply_substitute_filter(df)
-            # Понижаем эффективную вероятность дубликата-субститута, чтобы он не попадал в черновик
-            df["pred_prob"] = np.where(is_redundant_sub, df["pred_prob"] * 0.15, df["pred_prob"]).astype(np.float32)
+            df["pred_prob"] = np.where(is_redundant_sub, df["pred_prob"] * 0.12, df["pred_prob"]).astype(np.float32)
             df = df.sort_values(
                 by=["session_id", "pred_prob", "sku"],
                 ascending=[True, False, True],
@@ -245,7 +229,6 @@ class CartRanker:
         return result
 
     def save(self, path: str | Path) -> None:
-        """Сохраняет обученный бустинг на диск."""
         target_path = Path(path)
         target_path.parent.mkdir(parents=True, exist_ok=True)
         with target_path.open("wb") as f:
@@ -253,7 +236,6 @@ class CartRanker:
 
     @classmethod
     def load(cls, path: str | Path) -> "CartRanker":
-        """Загружает сериализованный бустинг с диска."""
         with Path(path).open("rb") as f:
             obj = pickle.load(f)
         if not isinstance(obj, cls):
@@ -266,10 +248,7 @@ def evaluate_predictions(
     actual_targets_df: pd.DataFrame,
     features_df: pd.DataFrame | None = None,
 ) -> dict[str, float]:
-    """
-    Векторизованный расчет продуктовых метрик качества черновика корзины,
-    включая метрики Спринта 3 (доля дубликатов-субститутов и точность Exploration).
-    """
+    """Векторизованный расчет продуктовых метрик качества черновика корзины."""
     validate_contract(predictions_df, "ranked_predictions_df")
     validate_contract(actual_targets_df, "session_targets")
 
@@ -330,7 +309,6 @@ def evaluate_predictions(
     else:
         recall = 0.0
 
-    # Расчет доли дубликатов-субститутов в черновике (если передана матрица признаков с семантическими группами)
     substitute_dup_rate = 0.0
     if features_df is not None and "feat_sku_semantic_group" in features_df.columns:
         sem_map = features_df[["session_id", "sku", "feat_sku_semantic_group"]].drop_duplicates(
@@ -341,7 +319,6 @@ def evaluate_predictions(
             dups = draft_sem.duplicated(subset=["session_id", "feat_sku_semantic_group"], keep="first")
             substitute_dup_rate = float(dups.mean())
 
-    # Точность угадывания новых товаров (Exploration Hit Rate)
     new_in_draft = draft_df[draft_df["is_new_item"] == 1]
     if len(new_in_draft) > 0:
         new_hits = new_in_draft.merge(actual_df, on=["session_id", "sku"], how="inner")
@@ -360,23 +337,3 @@ def evaluate_predictions(
         "substitute_dup_rate": round(substitute_dup_rate, 4),
         "exploration_hit_rate": round(exploration_hit_rate, 4),
     }
-
-
-if __name__ == "__main__":
-    train_df, test_df, test_targets = generate_synthetic_benchmark()
-    configs = [
-        ("Этап 1: Повтор прошлой корзины (K=6)", dict(model_type="last_cart", sizing_strategy="fixed_k", fixed_k=6)),
-        ("Этап 2: Частотная Time-Decay (K=6)", dict(model_type="time_decay", sizing_strategy="fixed_k", fixed_k=6)),
-        ("Этап 3: Бустинг на циклах (K=6)", dict(model_type="ml_boosting", sizing_strategy="fixed_k", fixed_k=6)),
-        ("Этап 4: Бустинг + Динамический K", dict(model_type="ml_boosting", sizing_strategy="dynamic_utility")),
-        ("Этап 5: Бустинг + Фильтр субститутов", dict(model_type="ml_boosting", sizing_strategy="dynamic_utility", resolve_substitutes=True)),
-        ("Этап 6: Бустинг + Exploration (Интерес)", dict(model_type="ml_boosting", sizing_strategy="dynamic_utility", resolve_substitutes=True, include_exploration=True)),
-    ]
-    for label, kw in configs:
-        ranker = CartRanker(**kw).fit(train_df)
-        preds = ranker.predict_and_size(test_df)
-        m = evaluate_predictions(preds, test_targets, test_df)
-        print(
-            f"{label:<42} | Acc: {m['acceptance_rate']:.1%} | Rej: {m['rejection_rate']:.1%} "
-            f"| DupSub: {m['substitute_dup_rate']:.1%} | Saved: +{m['net_saved_actions']:.2f}"
-        )
