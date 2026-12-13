@@ -71,31 +71,46 @@ def _substitute_attributes(row: dict[Hashable, Any]) -> tuple[str, str] | None:
     return group, signature
 
 
-def _same_product(first: tuple[str, str], second: tuple[str, str]) -> bool:
-    """Нужно совпадение хотя бы по одному полю и ни одного противоречия."""
-    shared = [(a, b) for a, b in zip(first, second) if a and b]
-    return bool(shared) and all(a == b for a, b in shared)
-
-
 def _unique_items(items: pd.DataFrame) -> Iterator[dict[Hashable, Any]]:
-    """Сравнивает товар только с уже оставленными лидерами его категории."""
-    legacy = _SUBSTITUTE_COLUMNS.isdisjoint(items.columns)
-    seen_names: set[tuple[str, str]] = set()
-    leaders: dict[str, list[tuple[str, str]]] = {}
-    for row in items.to_dict(orient="records"):
+    """Использует одно поле для сравнения, только если второе однозначно."""
+    rows = items.to_dict(orient="records")
+    if _SUBSTITUTE_COLUMNS.isdisjoint(items.columns):
+        seen_names: set[tuple[str, str]] = set()
+        for row in rows:
+            identity = _normalized(row["category"]), _normalized(row["sku_name"])
+            if identity not in seen_names:
+                seen_names.add(identity)
+                yield row
+        return
+
+    signatures: dict[tuple[str, str], set[str]] = {}
+    groups: dict[tuple[str, str], set[str]] = {}
+    candidates: dict[int, tuple[str, str, str]] = {}
+    for row in rows:
+        attributes = _substitute_attributes(row)
+        if attributes is None:
+            continue
         category = _normalized(row["category"])
-        if legacy:
-            identity = category, _normalized(row["sku_name"])
-            if identity in seen_names:
+        group, signature = attributes
+        candidates[row["sku"]] = category, group, signature
+        if group and signature:
+            signatures.setdefault((category, group), set()).add(signature)
+            groups.setdefault((category, signature), set()).add(group)
+
+    seen: set[tuple[str, str, str]] = set()
+    for row in rows:
+        if row["sku"] in candidates:
+            category, group, signature = candidates[row["sku"]]
+            keys: list[tuple[str, str, str]] = []
+            if group and signature:
+                keys.append((category, group, signature))
+            if group and len(signatures.get((category, group), ())) <= 1:
+                keys.append((category, group, ""))
+            if signature and len(groups.get((category, signature), ())) <= 1:
+                keys.append((category, "", signature))
+            if not seen.isdisjoint(keys):
                 continue
-            seen_names.add(identity)
-        else:
-            attributes = _substitute_attributes(row)
-            if attributes is not None:
-                previous = leaders.setdefault(category, [])
-                if any(_same_product(attributes, other) for other in previous):
-                    continue
-                previous.append(attributes)
+            seen.update(keys)
         yield row
 
 

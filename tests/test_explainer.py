@@ -76,6 +76,23 @@ class CartExplainerTest(unittest.TestCase):
                 result = self.explainer.format_cart_output(ranked, signals, products)
                 self.assertEqual([item["sku"] for item in result["draft"]], expected)
 
+    def test_missing_semantic_value_cannot_hide_distinct_products(self) -> None:
+        ranked, features, catalog = self._milk_pair()
+        ranked = pd.concat([ranked, self.ranked.assign(sku=103)], ignore_index=True)
+        features = pd.concat([features, self.features.assign(sku=103)], ignore_index=True)
+        catalog = pd.concat([catalog, self.catalog.assign(sku=103)], ignore_index=True)
+        features["feat_u2s_category_cooccurrence"] = [0.0, 0.04, 0.04]
+        for groups, signatures in (
+            ([7, 7, 7], [pd.NA, "3.2", "1.5"]),
+            ([pd.NA, 7, 8], ["3.2", "3.2", "3.2"]),
+        ):
+            signals = features.assign(feat_sku_semantic_group=pd.Series(groups, dtype="Int32"))
+            products = catalog.assign(semantic_signature=pd.Series(signatures, dtype="string"))
+            for ranks, expected in (([1, 2, 3], [101, 102, 103]), ([3, 1, 2], [102, 103, 101])):
+                with self.subTest(groups=groups, signatures=signatures, ranks=ranks):
+                    result = self.explainer.format_cart_output(ranked.assign(rank=ranks), signals, products)
+                    self.assertEqual([item["sku"] for item in result["draft"]], expected)
+
     def test_keeps_identically_named_items_without_evidence_of_substitution(self) -> None:
         ranked, features, catalog = self._milk_pair()
         catalog["sku_name"] = "Молоко"
