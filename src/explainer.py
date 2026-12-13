@@ -15,8 +15,23 @@ from src.contracts import validate_contract
 
 _CANDIDATE_KEY = ["session_id", "user_client_id", "sku"]
 _METADATA = ["sku_name", "category"]
+_SUBSTITUTE_FEATURES = ("feat_sku_semantic_group", "feat_u2s_category_cooccurrence")
+_INTEREST_FEATURES = (
+    "feat_u2s_favorite_count",
+    "feat_u2s_search_hits",
+    "feat_u2s_click_count",
+    "feat_u2s_view_count",
+    "feat_u2s_days_since_view",
+)
+_OPTIONAL_FEATURES = ("feat_cycle_maturity", "feat_u2s_last_cart", *_SUBSTITUTE_FEATURES, *_INTEREST_FEATURES)
+_SUBSTITUTE_COLUMNS = frozenset((*_SUBSTITUTE_FEATURES, "semantic_signature"))
+_INTEREST_COLUMNS = _SUBSTITUTE_COLUMNS.union(_INTEREST_FEATURES)
+_COOCCURRENCE_LIMIT = 0.15
 _REASON_TEXT = {
+    "favorite": "Вы добавляли этот товар в избранное.",
     "search": "Подходит к вашему запросу.",
+    "click": "Вы переходили к карточке товара.",
+    "view": "Вы уже смотрели этот товар.",
     "cycle": "Похоже, пора пополнить запас.",
     "habit": "Товар из вашей истории.",
     "popular": "Этот товар часто добавляют в корзину.",
@@ -33,20 +48,60 @@ def _validate_predictions(predictions: pd.DataFrame) -> None:
     validate_contract(predictions, "ranked_predictions_df")
 
 
-def _reason_tag(row: dict[Hashable, Any]) -> str:
-    """Выбирает первый доступный сигнал в порядке приоритета."""
-    maturity = row.get("feat_cycle_maturity")
-    tag = "model_score"
-    if row["source_search"] == 1:
-        tag = "search"
-    elif isinstance(maturity, Real) and 0.8 <= float(maturity) <= 1.55:
-        tag = "cycle"
-    elif row.get("feat_u2s_last_cart") == 1 or row["source_habit"] == 1:
-        tag = "habit"
-    elif row["source_cold"] == 1:
-        tag = "popular"
+def _normalized(value: Any) -> str:
+    """Приводит текст и числовые идентификаторы групп к ключу сравнения."""
+    return "" if pd.isna(value) else " ".join(str(value).casefold().split())
 
-    return tag
+
+def _duplicate_key(row: dict[Hashable, Any]) -> tuple[str, ...] | None:
+    """Дает общий ключ только товарам, которые можно считать заменами."""
+    category = _normalized(row["category"])
+    if _SUBSTITUTE_COLUMNS.isdisjoint(row):
+        return category, _normalized(row["sku_name"])
+
+    if not row["selected_for_draft"]:
+        return None
+    for flag in (row["is_new_item"], row["is_new_item_feature"]):
+        if pd.isna(flag) or flag != 0:
+            return None
+    rate = row.get("feat_u2s_category_cooccurrence")
+    if not isinstance(rate, Real) or not 0 <= float(rate) < _COOCCURRENCE_LIMIT:
+        return None
+
+    group = _normalized(row.get("feat_sku_semantic_group"))
+    signature = _normalized(row.get("semantic_signature"))
+    if not group and not signature:
+        return None
+    return category, group, signature
+
+
+def _signal(value: Any) -> float:
+    """Считает отсутствующий признак нулевым при выборе объяснения."""
+    return float(value) if isinstance(value, Real) and np.isfinite(float(value)) else 0.0
+
+
+def _reason_tag(row: dict[Hashable, Any]) -> str:
+    """Ставит явное действие выше прогноза по истории покупок."""
+    if _signal(row.get("feat_u2s_favorite_count")) > 0:
+        return "favorite"
+    interest = _signal(row["source_search"]) == 1
+    legacy_search = interest and _INTEREST_COLUMNS.isdisjoint(row)
+    if _signal(row.get("feat_u2s_search_hits")) > 0 or legacy_search:
+        return "search"
+    if _signal(row.get("feat_u2s_click_count")) > 0:
+        return "click"
+    views = _signal(row.get("feat_u2s_view_count"))
+    if views > 0 and (interest or _signal(row["is_new_item"]) == 1):
+        return "view"
+    if 0.8 <= _signal(row.get("feat_cycle_maturity")) <= 1.55:
+        return "cycle"
+    if _signal(row.get("feat_u2s_last_cart")) == 1 or _signal(row["source_habit"]) == 1:
+        return "habit"
+    if views >= 2:
+        return "view"
+    if _signal(row["source_cold"]) == 1:
+        return "popular"
+    return "model_score"
 
 
 class CartExplainer:
@@ -77,15 +132,16 @@ class CartExplainer:
                 raise ValueError("sku должен содержать целые числа без пропусков.")
 
         ranked = ranked_predictions_df[
-            [*_CANDIDATE_KEY, "pred_prob", "rank", "selected_for_draft"]
+            [*_CANDIDATE_KEY, "pred_prob", "rank", "selected_for_draft", "is_new_item"]
         ].reset_index(drop=True)
-        optional_signals = [
-            name for name in ("feat_cycle_maturity", "feat_u2s_last_cart") if name in features_df
-        ]
+        optional_signals = [name for name in _OPTIONAL_FEATURES if name in features_df]
         features = features_df[
-            [*_CANDIDATE_KEY, "source_search", "source_habit", "source_cold", *optional_signals]
-        ].reset_index(drop=True)
-        catalog = sku_catalog_df[["sku", *_METADATA]].reset_index(drop=True)
+            [*_CANDIDATE_KEY, "is_new_item", "source_search", "source_habit", "source_cold", *optional_signals]
+        ].rename(columns={"is_new_item": "is_new_item_feature"}).reset_index(drop=True)
+        metadata = ["sku", *_METADATA]
+        if "semantic_signature" in sku_catalog_df:
+            metadata.append("semantic_signature")
+        catalog = sku_catalog_df[metadata].reset_index(drop=True)
 
         items = ranked.merge(features, on=_CANDIDATE_KEY, how="left", validate="one_to_one")
         items = items.merge(catalog, on="sku", how="left", validate="many_to_one", indicator=True)
@@ -98,10 +154,11 @@ class CartExplainer:
         items = items.sort_values(["selected_for_draft", "rank", "sku"], ascending=[False, True, True])
         seen: set[tuple[str, ...]] = set()
         for row in items.to_dict(orient="records"):
-            identity = tuple(" ".join(row[column].casefold().split()) for column in _METADATA)
-            if identity in seen:
-                continue
-            seen.add(identity)
+            identity = _duplicate_key(row)
+            if identity is not None:
+                if identity in seen:
+                    continue
+                seen.add(identity)
 
             probability = float(row["pred_prob"])
             tag = _reason_tag(row)
