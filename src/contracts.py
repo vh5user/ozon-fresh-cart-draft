@@ -122,13 +122,17 @@ def validate_api_session_response(payload: dict[str, Any]) -> bool:
 
 
 def generate_synthetic_benchmark(
-    n_train_sessions: int = 350,
-    n_test_sessions: int = 200,
+    n_train_sessions: int = 400,
+    n_test_sessions: int = 220,
     seed: int = 42,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Формирует контрольные выборки (train_features_df, test_features_df, test_targets_df)
-    по контрактам п. 3.1 и п. 3.2 для автономной проверки лестницы моделей и стенда валидации.
+    по контрактам п. 3.1 и п. 3.2.
+    Включает эффекты Спринта 3:
+      1. Взаимозаменяемые субституты (например, 2 бренда яиц С0, которые пользователь чередует в разных визитах)
+         против комплементарных пар одной категории (например, свиной и говяжий фарш в одной корзине).
+      2. Сигналы неподтвержденного интереса (Exploration: просмотры карточек и поисковые запросы без прошлой покупки).
     """
     rng = np.random.default_rng(seed)
 
@@ -139,48 +143,93 @@ def generate_synthetic_benchmark(
         for s_idx in range(start_idx, start_idx + n_sessions):
             session_id = f"sess_{s_idx:04d}"
             user_id = int((s_idx % 60) + 1000)
-            visit_scale = float(rng.choice([0.45, 1.0, 1.55], p=[0.35, 0.45, 0.20]))
-            avg_cart_size = round(4.6 * visit_scale, 2)
+            visit_scale = float(rng.choice([0.50, 1.0, 1.50], p=[0.30, 0.50, 0.20]))
+            avg_cart_size = round(4.8 * visit_scale, 2)
             is_weekend = int((s_idx % 7) in (5, 6))
-            n_cands = int(rng.integers(14, 24))
+            n_cands = int(rng.integers(15, 24))
+
+            # Моделируем 2 пары внутри сессии:
+            # Пара (c_idx 0 и 1) — взаимозаменяемые субституты (яйца С0 разных брендов: cooccurrence ~ 0.02, берут только один)
+            # Пара (c_idx 2 и 3) — комплементарные товары одной категории (два вида фарша: cooccurrence ~ 0.78, берут оба вместе)
+            sub_winner = int(rng.choice([0, 1]))
+            comp_active = bool(rng.random() < 0.62 * visit_scale)
 
             for c_idx in range(n_cands):
                 sku = int(10000 + c_idx * 7 + (user_id % 13))
-                is_new = int(c_idx >= int(n_cands * 0.78))
+                is_new = int(c_idx >= int(n_cands * 0.74))
+                category_id = int(c_idx // 2)
 
-                if is_new == 0:
-                    buy_rate = float(np.clip(rng.beta(2.2, 3.0), 0.05, 0.95))
+                if c_idx in (0, 1):
+                    # Субституты (2 бренда яиц С0): оба часто встречаются в истории, но никогда в одной корзине
+                    semantic_group = int(100 + (user_id % 13))
+                    cat_cooc = round(float(rng.uniform(0.0, 0.06)), 4)
+                    buy_rate = float(np.clip(rng.normal(0.66, 0.06), 0.50, 0.82))
+                    avg_interval = 7.0
+                    days_since_last = float(rng.integers(6, 9))
+                    in_last_cart = int(c_idx == sub_winner)
+                    time_decay = float(buy_rate * (0.5 ** (days_since_last / 14.0)))
+                    maturity = round(days_since_last / avg_interval, 4)
+                    view_cnt, search_hits, days_since_view = 1, 0, 6.0
+                    source_habit, source_search, source_cold = 1, 0, 0
+                    # Истинная покупка: пользователь берет только ОДИН бренд яиц за визит
+                    true_prob = 0.84 if c_idx == sub_winner else 0.03
+                elif c_idx in (2, 3):
+                    # Комплементы одной категории (свиной и говяжий фарш): разная семантика, высокая совместная покупка
+                    semantic_group = int(200 + c_idx * 10 + (user_id % 13))
+                    cat_cooc = round(float(rng.uniform(0.68, 0.92)), 4)
+                    buy_rate = float(np.clip(rng.normal(0.58, 0.07), 0.42, 0.78))
+                    avg_interval = 10.0
+                    days_since_last = float(rng.integers(8, 13)) if comp_active else float(rng.integers(1, 4))
+                    in_last_cart = int(not comp_active)
+                    time_decay = float(buy_rate * (0.5 ** (days_since_last / 14.0)))
+                    maturity = round(days_since_last / avg_interval, 4)
+                    view_cnt, search_hits, days_since_view = 2, 0, 4.0
+                    source_habit, source_search, source_cold = 1, 0, 0
+                    true_prob = 0.78 if comp_active else 0.08
+                elif is_new == 0:
+                    semantic_group = int(300 + c_idx * 10 + (user_id % 13))
+                    cat_cooc = round(float(rng.uniform(0.20, 0.55)), 4)
+                    buy_rate = float(np.clip(rng.beta(2.2, 3.0), 0.05, 0.92))
                     avg_interval = float(rng.choice([3.0, 7.0, 14.0, 30.0], p=[0.25, 0.40, 0.20, 0.15]))
                     days_since_last = float(rng.integers(1, 35))
                     in_last_cart = int((days_since_last <= 7.0) or (rng.random() < buy_rate * 0.55))
                     time_decay = float(buy_rate * (0.5 ** (days_since_last / 14.0)))
                     maturity = round(days_since_last / avg_interval, 4)
-                    source_habit, source_cold = 1, 0
-                else:
-                    buy_rate = 0.0
-                    avg_interval = 14.0
-                    days_since_last = 999.0
-                    in_last_cart = 0
-                    time_decay = 0.0
-                    maturity = 0.0
-                    source_habit, source_cold = 0, 1
+                    view_cnt = int(rng.integers(0, 3))
+                    search_hits = int(rng.random() < 0.15)
+                    days_since_view = float(rng.integers(1, 14))
+                    source_habit, source_search, source_cold = 1, search_hits, 0
 
-                sku_pop = float(rng.uniform(0.05, 0.55))
-                raw_score = float(np.clip(0.5 + 0.5 * time_decay if is_new == 0 else 0.45 * sku_pop, 0.01, 0.99))
-
-                # Истинная закономерность: штраф за покупку накануне и пик при созревании цикла (0.85 <= maturity <= 1.5)
-                if is_new == 0:
                     if maturity < 0.45:
                         cycle_mult = 0.10
                     elif 0.80 <= maturity <= 1.55:
                         cycle_mult = 1.45
                     else:
                         cycle_mult = 0.70
-                    base_p = buy_rate * cycle_mult
+                    true_prob = float(np.clip(buy_rate * cycle_mult * visit_scale, 0.01, 0.92))
                 else:
-                    base_p = 0.06 * sku_pop
+                    # Новые товары (is_new_item = 1): либо пользователь присматривался (view/search), либо холодный фон
+                    semantic_group = int(500 + c_idx * 10 + (user_id % 13))
+                    cat_cooc = 0.30
+                    buy_rate, avg_interval, days_since_last = 0.0, 14.0, 999.0
+                    in_last_cart, time_decay, maturity = 0, 0.0, 0.0
 
-                true_prob = float(np.clip(base_p * visit_scale * (1.1 if is_weekend else 1.0), 0.01, 0.94))
+                    has_intent = bool((c_idx == int(n_cands * 0.74)) and (rng.random() < 0.68))
+                    if has_intent:
+                        view_cnt = int(rng.integers(3, 7))
+                        search_hits = int(rng.integers(1, 3))
+                        days_since_view = float(rng.integers(1, 4))
+                        source_habit, source_search, source_cold = 0, 1, 0
+                        true_prob = float(np.clip(0.58 + 0.05 * view_cnt, 0.45, 0.86))
+                    else:
+                        view_cnt = int(rng.random() < 0.20)
+                        search_hits = 0
+                        days_since_view = 30.0
+                        source_habit, source_search, source_cold = 0, 0, 1
+                        true_prob = 0.04
+
+                sku_pop = float(rng.uniform(0.05, 0.55))
+                raw_score = float(np.clip(0.5 + 0.5 * time_decay if is_new == 0 else 0.45 * sku_pop, 0.01, 0.99))
                 target = int(rng.random() < true_prob)
 
                 feat_rows.append(
@@ -189,7 +238,7 @@ def generate_synthetic_benchmark(
                         "user_client_id": user_id,
                         "sku": sku,
                         "source_habit": np.int8(source_habit),
-                        "source_search": np.int8(0),
+                        "source_search": np.int8(source_search),
                         "source_collab": np.int8(is_new),
                         "source_cold": np.int8(source_cold),
                         "candidate_raw_score": np.float32(raw_score),
@@ -204,6 +253,12 @@ def generate_synthetic_benchmark(
                         "feat_user_avg_cart_size": avg_cart_size,
                         "feat_sku_popularity": round(sku_pop, 4),
                         "feat_ctx_is_weekend": np.int8(is_weekend),
+                        "feat_sku_category_id": np.int32(category_id),
+                        "feat_sku_semantic_group": np.int32(semantic_group),
+                        "feat_u2s_category_cooccurrence": np.float32(cat_cooc),
+                        "feat_u2s_view_count": np.int32(view_cnt),
+                        "feat_u2s_search_hits": np.int32(search_hits),
+                        "feat_u2s_days_since_view": np.float32(days_since_view),
                     }
                 )
                 if target == 1:
