@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Iterator
+from collections import defaultdict
+from collections.abc import Hashable, Iterator, Sequence
 from numbers import Real
 from typing import Any
 
@@ -24,8 +25,7 @@ _INTEREST_FEATURES = (
     "feat_u2s_days_since_view",
 )
 _OPTIONAL_FEATURES = ("feat_cycle_maturity", "feat_u2s_last_cart", *_SUBSTITUTE_FEATURES, *_INTEREST_FEATURES)
-_SUBSTITUTE_COLUMNS = frozenset((*_SUBSTITUTE_FEATURES, "semantic_signature"))
-_INTEREST_COLUMNS = _SUBSTITUTE_COLUMNS.union(_INTEREST_FEATURES)
+_INTEREST_COLUMNS = frozenset((*_SUBSTITUTE_FEATURES, "semantic_signature", *_INTEREST_FEATURES))
 _COOCCURRENCE_LIMIT = 0.15
 _REASON_TEXT = {
     "favorite": "Вы добавляли этот товар в избранное.",
@@ -53,29 +53,8 @@ def _normalized(value: Any) -> str:
     return "" if pd.isna(value) else " ".join(str(value).casefold().split())
 
 
-def _is_substitute_candidate(row: dict[Hashable, Any]) -> bool:
-    """Проверяет, что товар знаком, попал в черновик и редко покупается совместно."""
-    if not row["selected_for_draft"]:
-        return False
-    for flag in (row["is_new_item"], row["is_new_item_feature"]):
-        if pd.isna(flag) or flag != 0:
-            return False
-    rate = row.get("feat_u2s_category_cooccurrence")
-    return isinstance(rate, Real) and 0 <= float(rate) < _COOCCURRENCE_LIMIT
-
-
-def _unique_items(items: pd.DataFrame) -> Iterator[dict[Hashable, Any]]:
-    """Использует одно поле для сравнения, только если второе однозначно."""
-    rows = items.to_dict(orient="records")
-    if _SUBSTITUTE_COLUMNS.isdisjoint(items.columns):
-        seen_names: set[tuple[str, str]] = set()
-        for row in rows:
-            identity = _normalized(row["category"]), _normalized(row["sku_name"])
-            if identity not in seen_names:
-                seen_names.add(identity)
-                yield row
-        return
-
+def _semantic_peers(rows: list[dict[Hashable, Any]]) -> dict[int, set[int]]:
+    """Сопоставляет знакомые товары черновика по однозначной группе или сигнатуре."""
     signatures: dict[tuple[str, str], set[str]] = {}
     groups: dict[tuple[str, str], set[str]] = {}
     candidates: dict[int, tuple[str, str, str]] = {}
@@ -86,23 +65,52 @@ def _unique_items(items: pd.DataFrame) -> Iterator[dict[Hashable, Any]]:
         if group and signature:
             signatures.setdefault((category, group), set()).add(signature)
             groups.setdefault((category, signature), set()).add(group)
-        if (group or signature) and _is_substitute_candidate(row):
+        flags = (row["is_new_item"], row["is_new_item_feature"])
+        familiar = all(pd.notna(flag) and flag == 0 for flag in flags)
+        if row["selected_for_draft"] and (group or signature) and familiar:
             candidates[row["sku"]] = category, group, signature
 
-    seen: set[tuple[str, str, str]] = set()
+    matches: dict[tuple[str, str, str], set[int]] = defaultdict(set)
+    for sku, (category, group, signature) in candidates.items():
+        if group and signature:
+            matches[category, group, signature].add(sku)
+        if group and len(signatures.get((category, group), ())) <= 1:
+            matches[category, group, ""].add(sku)
+        if signature and len(groups.get((category, signature), ())) <= 1:
+            matches[category, "", signature].add(sku)
+
+    peers: dict[int, set[int]] = defaultdict(set)
+    for matching in matches.values():
+        for sku in matching:
+            peers[sku].update(matching - {sku})
+    return peers
+
+
+def _alternates(first: set[int], second: set[int], rate_a: Any, rate_b: Any) -> bool:
+    """Для раздельных покупок без частот ищет возврат к одной из марок."""
+    if pd.isna(rate_a) and pd.isna(rate_b):
+        # У непересекающихся наборов визитов интервалы перекрываются только при A-B-A или B-A-B.
+        return bool(first and second) and min(first) < max(second) and min(second) < max(first)
+    return all(isinstance(rate, Real) and 0 <= float(rate) < _COOCCURRENCE_LIMIT for rate in (rate_a, rate_b))
+
+
+def _unique_items(items: pd.DataFrame, visits: dict[int, set[int]]) -> Iterator[dict[Hashable, Any]]:
+    """Сохраняет совместные покупки и оставляет лидера среди подтвержденных замен."""
+    rows = items.to_dict(orient="records")
+    peers = _semantic_peers(rows)
+    rates = {row["sku"]: row.get("feat_u2s_category_cooccurrence") for row in rows}
+    kept: set[int] = set()
     for row in rows:
-        if row["sku"] in candidates:
-            category, group, signature = candidates[row["sku"]]
-            keys: list[tuple[str, str, str]] = []
-            if group and signature:
-                keys.append((category, group, signature))
-            if group and len(signatures.get((category, group), ())) <= 1:
-                keys.append((category, group, ""))
-            if signature and len(groups.get((category, signature), ())) <= 1:
-                keys.append((category, "", signature))
-            if not seen.isdisjoint(keys):
-                continue
-            seen.update(keys)
+        sku = row["sku"]
+        similar = peers.get(sku, set())
+        purchases = visits.get(sku, set())
+        together = any(not purchases.isdisjoint(visits.get(other, set())) for other in similar)
+        if not together and any(
+            _alternates(purchases, visits.get(other, set()), rates[sku], rates[other])
+            for other in kept.intersection(similar)
+        ):
+            continue
+        kept.add(sku)
         yield row
 
 
@@ -111,7 +119,7 @@ def _signal(value: Any) -> float:
     return float(value) if isinstance(value, Real) and np.isfinite(float(value)) else 0.0
 
 
-def _reason_tag(row: dict[Hashable, Any]) -> str:
+def _reason_tag(row: dict[Hashable, Any], has_popularity: bool) -> str:
     """Ставит явное действие выше прогноза по истории покупок."""
     if _signal(row.get("feat_u2s_favorite_count")) > 0:
         return "favorite"
@@ -130,13 +138,25 @@ def _reason_tag(row: dict[Hashable, Any]) -> str:
         return "habit"
     if views >= 2:
         return "view"
-    if _signal(row["source_cold"]) == 1:
+    if has_popularity and _signal(row["source_cold"]) == 1:
         return "popular"
     return "model_score"
 
 
 class CartExplainer:
     """Готовит карточки для выдачи по одному визиту пользователя."""
+
+    def __init__(
+        self, *, history: Sequence[Sequence[dict[str, int]]] = (), has_popularity: bool = True
+    ) -> None:
+        """Из прошлых корзин в порядке времени запоминает визиты и последнее количество по SKU."""
+        self._has_popularity = has_popularity
+        self._visits: dict[int, set[int]] = defaultdict(set)
+        self._last_qty: dict[int, int] = {}
+        for index, basket in enumerate(history):
+            for item in basket:
+                self._visits[item["sku"]].add(index)
+                self._last_qty[item["sku"]] = item["qty"]
 
     def format_cart_output(
         self,
@@ -183,9 +203,9 @@ class CartExplainer:
                 raise ValueError(f"В каталоге {column} должен содержать непустой текст.")
 
         items = items.sort_values(["selected_for_draft", "rank", "sku"], ascending=[False, True, True])
-        for row in _unique_items(items):
+        for row in _unique_items(items, self._visits):
             probability = float(row["pred_prob"])
-            tag = _reason_tag(row)
+            tag = _reason_tag(row, self._has_popularity)
             text = f"Шанс добавления в корзину составляет {probability:.0%}."
             if tag in _REASON_TEXT:
                 text = f"{_REASON_TEXT[tag]} {text}"
@@ -198,7 +218,7 @@ class CartExplainer:
                 "reason_text": text,
             }
             if row["selected_for_draft"] == 1:
-                item["recommended_qty"] = 1
+                item["recommended_qty"] = self._last_qty.get(row["sku"], 1)
                 result["draft"].append(item)
             else:
                 result["explore"].append(item)
