@@ -11,6 +11,7 @@ from threading import Lock
 from uuid import uuid4
 
 import pandas as pd
+import pyarrow.dataset as ds
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -140,9 +141,10 @@ class _Session:
     train_cutoff: pd.Timestamp
     history: list[_Visit] = field(default_factory=list)
     draft_skus: set[int] = field(default_factory=set)
+    interest: pd.DataFrame | None = None
 
     def model_inputs(self, catalog: pd.DataFrame, demo: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
-        """Передает U2 одно добавление на позицию и каталог без чужих покупок."""
+        """Объединяет прошлый интерес с одной записью на каждую купленную позицию."""
         rows = [
             (self.user_id, pd.Timestamp(visit.date.value), "to_cart", "to_cart", None,
              item["sku"], visit.number, 1)
@@ -152,12 +154,28 @@ class _Session:
             {"sku": "Int64", "is_cart_add": "int8", "timestamp": "datetime64[ns]"}
         )
         known = events["sku"].isin(catalog["sku"])
-        if not demo or known.all():
-            return events.loc[known], catalog
-        extra = events.loc[~known, ["sku"]].drop_duplicates().astype({"sku": "int64"})
-        extra["sku_name"] = "Товар " + extra["sku"].astype(str)
-        extra["category"] = "Без категории"
-        return events, pd.concat([catalog, extra], ignore_index=True)
+        if demo and not known.all():
+            extra = events.loc[~known, ["sku"]].drop_duplicates().astype({"sku": "int64"})
+            extra["sku_name"] = "Товар " + extra["sku"].astype(str)
+            extra["category"] = "Без категории"
+            catalog = pd.concat([catalog, extra], ignore_index=True)
+        else:
+            events = events.loc[known]
+        if self.interest is not None and not self.interest.empty:
+            # Поиск без SKU тоже нужен U2. Фильтр по каталогу относится только к покупкам.
+            events = self.interest if events.empty else pd.concat([self.interest, events], ignore_index=True)
+            events = events.sort_values("timestamp", kind="stable", ignore_index=True)
+        return events, catalog
+
+
+@dataclass
+class _Recommendations:
+    """Результат расчета до сохранения сессии и отправки ответа."""
+
+    cart: dict
+    headers: dict[str, str]
+    model_version: str
+    is_cold_start: bool
 
 
 def _is_integer(value: object, minimum: int | None = None) -> bool:
@@ -314,6 +332,23 @@ def _train_events(data_dir: Path) -> pd.DataFrame:
     return selected.sort_values("timestamp", ignore_index=True)
 
 
+def _past_interest(events: pd.DataFrame, session: _Session) -> pd.DataFrame:
+    """Фиксирует события до выбранного визита и связывает их с нумерацией профиля."""
+    past = events.loc[events["timestamp"] < pd.Timestamp(session.train_cutoff.value)].copy()
+    if past.empty:
+        return past
+    visits = session.history
+    starts = pd.DatetimeIndex([pd.Timestamp(visit.date.value) for visit in visits])
+    positions = starts.searchsorted(past["timestamp"], side="right")
+    # У визитов до начала пресета свои номера, не пересекающиеся с виртуальными.
+    before = positions == 0
+    numbers = pd.Series([0, *(visit.number for visit in visits)]).to_numpy()[positions]
+    numbers[before] = -1 - past["session_id"][before].factorize()[0]
+    past["session_id"] = numbers
+    past["user_client_id"] = session.user_id
+    return past
+
+
 def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
     """Создает приложение с указанным фронтендом и файлом профилей."""
     application = FastAPI()
@@ -361,14 +396,34 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         return train, ranker, path.name if has_weights else "demo"
 
     @lru_cache(maxsize=8)
+    def profile_interest(user_id: int | str) -> pd.DataFrame | None:
+        """Читает только события интереса владельца профиля, независимо от разметки train."""
+        path = data_dir / "events_sessionized.parquet"
+        if not path.exists():
+            return None
+        try:
+            source = ds.dataset(path, format="parquet")
+            owner = ds.field("user_client_id").cast("string") == str(user_id)
+            actions = ds.field("action_type").isin(["view", "click", "favorite", "search"])
+            table = source.to_table(
+                columns=CONTRACT_SCHEMAS["events_sessionized"],
+                filter=owner & actions & (ds.field("is_cart_add") == 0),
+            )
+            events = table.to_pandas().astype({"sku": "Int64", "is_cart_add": "int8"})
+            events["timestamp"] = pd.to_datetime(events["timestamp"], utc=True).dt.tz_localize(None)
+            return events
+        except (OSError, ValueError, TypeError, OverflowError) as error:
+            raise HTTPException(500, "Не удалось загрузить историю профиля.") from error
+
+    @lru_cache(maxsize=8)
     def feature_store(end: int) -> tuple[FeatureStore, str]:
         """Переиспользует статистику для сессий с одинаковым срезом train."""
         train, _, _ = load_artifacts()
         index, _ = catalog_index()
         return FeatureStore().fit(train.iloc[:end], index.catalog), "empty" if end == 0 else "train"
 
-    def session_response(session_id: str, session: _Session, hit_rate: float = 0.0) -> JSONResponse:
-        """Рассчитывает выдачу и сохраняет состояние после успешной сериализации."""
+    def recommend(session: _Session) -> _Recommendations:
+        """Строит признаки и выдачу для текущей даты без изменения состояния сессии."""
         index, source = catalog_index()
         train, ranker, model_source = load_artifacts()
         try:
@@ -389,22 +444,33 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             "X-Model-Source": model_source,
             "X-Train-Source": train_source,
             "X-Features-Source": "partial" if missing else "full",
+            "X-History-Source": "events" if session.interest is not None else "purchases",
         }
         if defaults:
             headers["X-Feature-Defaults"] = ",".join(defaults)
-        response = JSONResponse({
+        return _Recommendations(cart, headers, ranker.model_type, events.empty)
+
+    def session_response(session_id: str, session: _Session, hit_rate: float = 0.0) -> JSONResponse:
+        """Сохраняет состояние только после успешной сериализации выдачи."""
+        result = recommend(session)
+        cart = result.cart
+        payload = {
             "playground_session_id": session_id,
             "visit_number": session.number,
             "current_virtual_date": session.date.isoformat(),
             "history_summary": [visit.summary() for visit in session.history],
             **cart,
             "model_telemetry": {
-                "model_version": ranker.model_type,
+                "model_version": result.model_version,
                 "draft_size": len(cart["draft"]),
-                "is_cold_start": events.empty,
+                "is_cold_start": result.is_cold_start,
                 "last_visit_hit_rate": hit_rate,
             },
-        }, headers=headers)
+        }
+        try:
+            response = JSONResponse(payload, headers=result.headers)
+        except (ValueError, TypeError, RecursionError, OverflowError) as error:
+            raise HTTPException(500, "Не удалось сформировать ответ о сессии.") from error
         session.draft_skus = {int(row["sku"]) for row in cart["draft"]}
         sessions[session_id] = session
         return response
@@ -413,6 +479,10 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
     def init_session(request: InitRequest) -> JSONResponse:
         """Открывает независимую сессию покупателя."""
         session = _initial_session(request, personas_path)
+        if request.persona_id is not None:
+            events = profile_interest(session.user_id)
+            if events is not None:
+                session.interest = _past_interest(events, session)
         with lock:
             return session_response(uuid4().hex, session)
 
