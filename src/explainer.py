@@ -53,22 +53,15 @@ def _normalized(value: Any) -> str:
     return "" if pd.isna(value) else " ".join(str(value).casefold().split())
 
 
-def _substitute_attributes(row: dict[Hashable, Any]) -> tuple[str, str] | None:
-    """Возвращает признаки знакомого товара с низкой частотой совместных покупок."""
+def _is_substitute_candidate(row: dict[Hashable, Any]) -> bool:
+    """Проверяет, что товар знаком, попал в черновик и редко покупается совместно."""
     if not row["selected_for_draft"]:
-        return None
+        return False
     for flag in (row["is_new_item"], row["is_new_item_feature"]):
         if pd.isna(flag) or flag != 0:
-            return None
+            return False
     rate = row.get("feat_u2s_category_cooccurrence")
-    if not isinstance(rate, Real) or not 0 <= float(rate) < _COOCCURRENCE_LIMIT:
-        return None
-
-    group = _normalized(row.get("feat_sku_semantic_group"))
-    signature = _normalized(row.get("semantic_signature"))
-    if not group and not signature:
-        return None
-    return group, signature
+    return isinstance(rate, Real) and 0 <= float(rate) < _COOCCURRENCE_LIMIT
 
 
 def _unique_items(items: pd.DataFrame) -> Iterator[dict[Hashable, Any]]:
@@ -87,15 +80,14 @@ def _unique_items(items: pd.DataFrame) -> Iterator[dict[Hashable, Any]]:
     groups: dict[tuple[str, str], set[str]] = {}
     candidates: dict[int, tuple[str, str, str]] = {}
     for row in rows:
-        attributes = _substitute_attributes(row)
-        if attributes is None:
-            continue
         category = _normalized(row["category"])
-        group, signature = attributes
-        candidates[row["sku"]] = category, group, signature
+        group = _normalized(row.get("feat_sku_semantic_group"))
+        signature = _normalized(row.get("semantic_signature"))
         if group and signature:
             signatures.setdefault((category, group), set()).add(signature)
             groups.setdefault((category, signature), set()).add(group)
+        if (group or signature) and _is_substitute_candidate(row):
+            candidates[row["sku"]] = category, group, signature
 
     seen: set[tuple[str, str, str]] = set()
     for row in rows:

@@ -81,17 +81,24 @@ class CartExplainerTest(unittest.TestCase):
         ranked = pd.concat([ranked, self.ranked.assign(sku=103)], ignore_index=True)
         features = pd.concat([features, self.features.assign(sku=103)], ignore_index=True)
         catalog = pd.concat([catalog, self.catalog.assign(sku=103)], ignore_index=True)
-        features["feat_u2s_category_cooccurrence"] = [0.0, 0.04, 0.04]
         for groups, signatures in (
             ([7, 7, 7], [pd.NA, "3.2", "1.5"]),
             ([pd.NA, 7, 8], ["3.2", "3.2", "3.2"]),
         ):
             signals = features.assign(feat_sku_semantic_group=pd.Series(groups, dtype="Int32"))
             products = catalog.assign(semantic_signature=pd.Series(signatures, dtype="string"))
-            for ranks, expected in (([1, 2, 3], [101, 102, 103]), ([3, 1, 2], [102, 103, 101])):
-                with self.subTest(groups=groups, signatures=signatures, ranks=ranks):
-                    result = self.explainer.format_cart_output(ranked.assign(rank=ranks), signals, products)
+            for ranks, rate, selected, expected in (
+                ([1, 2, 3], 0.04, 1, [101, 102, 103]),
+                ([3, 1, 2], 0.04, 1, [102, 103, 101]),
+                ([1, 2, 3], 0.9, 1, [101, 102, 103]),
+                ([1, 2, 3], 0.04, 0, [101, 102]),
+            ):
+                with self.subTest(groups=groups, ranks=ranks, rate=rate, selected=selected):
+                    predictions = ranked.assign(rank=ranks, selected_for_draft=[1, 1, selected])
+                    signals["feat_u2s_category_cooccurrence"] = [0.0, 0.04, rate]
+                    result = self.explainer.format_cart_output(predictions, signals, products)
                     self.assertEqual([item["sku"] for item in result["draft"]], expected)
+                    self.assertEqual([item["sku"] for item in result["explore"]], [] if selected else [103])
 
     def test_keeps_identically_named_items_without_evidence_of_substitution(self) -> None:
         ranked, features, catalog = self._milk_pair()
