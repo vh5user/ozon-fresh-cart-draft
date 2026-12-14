@@ -137,8 +137,8 @@ class _Session:
     user_id: int | str
     number: int
     date: pd.Timestamp
+    train_cutoff: pd.Timestamp
     history: list[_Visit] = field(default_factory=list)
-    train_cutoff: pd.Timestamp | None = None
     draft_skus: set[int] = field(default_factory=set)
 
     def model_inputs(self, catalog: pd.DataFrame, demo: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -269,7 +269,8 @@ def _initial_session(request: InitRequest, personas_path: Path) -> _Session:
     if request.persona_id is None:
         if request.visit_index != 1:
             raise HTTPException(422, "Для выбора визита укажите профиль.")
-        return _Session(0, 1, pd.Timestamp.now().floor("s"))
+        start = pd.Timestamp.now(tz="UTC").tz_localize(None).floor("s")
+        return _Session(0, 1, start, train_cutoff=start)
 
     profiles, _ = _read_profiles(personas_path)
     profile = next((p for p in profiles if p["persona_id"] == request.persona_id), None)
@@ -287,10 +288,14 @@ def _initial_session(request: InitRequest, personas_path: Path) -> _Session:
         raise HTTPException(500, "Дата визита вне допустимого диапазона.") from error
     history = []
     for i, visit in enumerate(visits[:-1]):
-        if dates[i].value >= dates[i + 1].value:
+        gap_ns = dates[i + 1].value - dates[i].value
+        if gap_ns <= 0:
             raise HTTPException(500, "Нарушена хронология визитов.")
-        history.append(_Visit(visit["visit_index"], dates[i], visit["items"], visits[i + 1]["days_since_prev"]))
-    return _Session(profile["user_client_id"], request.visit_index, dates[-1], history, train_cutoff=dates[-1])
+        days = gap_ns / pd.Timedelta(days=1).value
+        history.append(_Visit(visit["visit_index"], dates[i], visit["items"], days))
+    return _Session(
+        profile["user_client_id"], request.visit_index, dates[-1], train_cutoff=dates[-1], history=history
+    )
 
 
 def _train_events(data_dir: Path) -> pd.DataFrame:
@@ -356,21 +361,20 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         return train, ranker, path.name if has_weights else "demo"
 
     @lru_cache(maxsize=8)
-    def feature_store(cutoff: pd.Timestamp | None) -> tuple[FeatureStore, str]:
-        """Для профиля фиксирует популярность на момент старта сессии."""
+    def feature_store(end: int) -> tuple[FeatureStore, str]:
+        """Переиспользует статистику для сессий с одинаковым срезом train."""
         train, _, _ = load_artifacts()
-        if cutoff is not None and not train.empty:
-            end = train["timestamp"].searchsorted(pd.Timestamp(cutoff.value), side="left")
-            train = train.iloc[:end]
         index, _ = catalog_index()
-        return FeatureStore().fit(train, index.catalog), "empty" if train.empty else "train"
+        return FeatureStore().fit(train.iloc[:end], index.catalog), "empty" if end == 0 else "train"
 
     def session_response(session_id: str, session: _Session, hit_rate: float = 0.0) -> JSONResponse:
         """Рассчитывает выдачу и сохраняет состояние после успешной сериализации."""
         index, source = catalog_index()
-        _, ranker, model_source = load_artifacts()
+        train, ranker, model_source = load_artifacts()
         try:
-            store, train_source = feature_store(session.train_cutoff)
+            cutoff = pd.Timestamp(session.train_cutoff.value)
+            end = train["timestamp"].searchsorted(cutoff, side="left")
+            store, train_source = feature_store(int(end))
             events, catalog = session.model_inputs(index.catalog, demo=source == "demo")
             # Как у U1, в матрице время без часового пояса, приведенное к UTC.
             features = store.build_online_features(events, pd.Timestamp(session.date.value), catalog)

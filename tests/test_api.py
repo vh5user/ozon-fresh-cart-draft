@@ -198,6 +198,19 @@ class DemoApiTests(unittest.TestCase):
         _, fresh = self.post("init", {})
         self.assertNotIn(800, [row["sku"] for row in fresh["explore"]])
 
+    def test_history_uses_exact_timestamps_when_profile_rounds_days(self) -> None:
+        """В истории три часа равны 0.125 суток, исходный профиль хранит один день."""
+        visits = [
+            {"visit_index": 1, "timestamp": "2026-10-01T10:00:00+03:00", "days_since_prev": 0, "items": []},
+            {"visit_index": 2, "timestamp": "2026-10-01T10:00:00Z", "days_since_prev": 1, "items": []},
+        ]
+        profile = {"persona_id": "p", "user_client_id": 1, "title": "Профиль",
+                   "description": "", "visits": visits}
+        self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
+        _, start = self.post("init", {"persona_id": "p", "visit_index": 2})
+        self.assertEqual(self.get_personas()[1], [profile])
+        self.assertEqual(start["history_summary"][0]["days_passed"], 0.125)
+
     def test_rejects_missing_or_invalid_profile_step(self) -> None:
         """Нельзя перескочить на неизвестный шаг или профиль."""
         self.post("init", {"persona_id": "unknown"}, 404)
@@ -227,17 +240,8 @@ class DemoApiTests(unittest.TestCase):
         self.assertEqual(headers["x-train-source"], "train")
         self.assertEqual([row["sku"] for row in data["explore"]], [22])
 
-    def test_profile_freezes_popularity_before_the_selected_visit(self) -> None:
-        """Даже через общую популярность не видны покупки от выбранного шага и далее."""
-        visits = [
-            {"visit_index": 1, "timestamp": "2026-01-02T10:00:00+02:00", "days_since_prev": 0,
-             "items": [{"sku": 2, "qty": 1}]},
-            {"visit_index": 2, "timestamp": "2026-01-03T08:00:00", "days_since_prev": 1,
-             "items": [{"sku": 3, "qty": 1}]},
-        ]
-        profile = {"persona_id": "p", "user_client_id": 1, "title": "Профиль",
-                   "description": "", "visits": visits}
-        self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
+    def write_daily_train(self) -> None:
+        """Записывает по одной покупке SKU 1, 2 и 3 в 08:00 UTC в первые три дня января."""
         catalog = pd.DataFrame({"sku": [1, 2, 3], "sku_name": ["Сыр", "Молоко", "Хлеб"],
                                 "category": ["Еда"] * 3})
         catalog.to_parquet(self.personas_path.with_name("sku_catalog_clean.parquet"))
@@ -248,6 +252,44 @@ class DemoApiTests(unittest.TestCase):
         events = pd.DataFrame({**keys, "timestamp": times, "action_type": "to_cart", "is_cart_add": 1,
                                "action_family": "to_cart", "search_query": None, "sku": [3, 1, 2]})
         events.to_parquet(self.personas_path.with_name("events_sessionized.parquet"))
+
+    def test_new_customer_freezes_popularity_strictly_before_utc_start(self) -> None:
+        """Виртуальная покупка не открывает события с момента старта и позже."""
+        self.write_daily_train()
+        with patch.object(pd.Timestamp, "now", return_value=pd.Timestamp("2026-01-02T08:00:00Z")):
+            _, start = self.post("init", {})
+        self.assertEqual([row["sku"] for row in start["explore"]], [1])
+        self.assertEqual(start["current_virtual_date"], "2026-01-02T08:00:00")
+        _, later = self.post("purchase", {
+            "playground_session_id": start["playground_session_id"], "days_passed": 7,
+            "items": [{"sku": 1, "qty": 2}],
+        })
+        self.assertEqual([row["sku"] for row in later["draft"] + later["explore"]], [1])
+
+    def test_reuses_popularity_until_the_next_training_event(self) -> None:
+        """Разные моменты старта до одного события используют общую статистику."""
+        self.write_daily_train()
+        times = pd.date_range("2026-01-02T07:00:00Z", periods=3, freq="h")
+        with patch.object(pd.Timestamp, "now", side_effect=times), patch.object(
+            FeatureStore, "fit", autospec=True, side_effect=FeatureStore.fit
+        ) as fit:
+            for expected in ([1], [1], [1, 2]):
+                _, start = self.post("init", {})
+                self.assertEqual([row["sku"] for row in start["explore"]], expected)
+            self.assertEqual(fit.call_count, 2)
+
+    def test_profile_freezes_popularity_before_the_selected_visit(self) -> None:
+        """Даже через общую популярность не видны покупки от выбранного шага и далее."""
+        self.write_daily_train()
+        visits = [
+            {"visit_index": 1, "timestamp": "2026-01-02T10:00:00+02:00", "days_since_prev": 0,
+             "items": [{"sku": 2, "qty": 1}]},
+            {"visit_index": 2, "timestamp": "2026-01-03T08:00:00", "days_since_prev": 1,
+             "items": [{"sku": 3, "qty": 1}]},
+        ]
+        profile = {"persona_id": "p", "user_client_id": 1, "title": "Профиль",
+                   "description": "", "visits": visits}
+        self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
         _, start = self.post("init", {"persona_id": "p"})
         self.assertEqual([row["sku"] for row in start["explore"]], [1])
         _, later = self.post("purchase", {
