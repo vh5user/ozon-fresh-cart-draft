@@ -430,11 +430,15 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             raise HTTPException(500, "Не удалось загрузить историю профиля.") from error
 
     @lru_cache(maxsize=8)
-    def feature_store(end: int) -> tuple[FeatureStore, str]:
+    def feature_store(end: int) -> tuple[FeatureStore, bool]:
         """Переиспользует статистику для сессий с одинаковым срезом train."""
         train, _, _ = load_artifacts()
         index, _ = catalog_index()
-        return FeatureStore().fit(train.iloc[:end], index.catalog), "empty" if end == 0 else "train"
+        past = train.iloc[:end]
+        # При отсутствии покупок U2 заполняет выдачу товарами из справочника.
+        purchases = past.loc[past["is_cart_add"] == 1, "sku"]
+        has_popularity = bool(purchases.isin(index.catalog["sku"]).any())
+        return FeatureStore().fit(past, index.catalog), has_popularity
 
     def recommend(session: _Session) -> _Recommendations:
         """Строит признаки и выдачу для текущей даты без изменения состояния сессии."""
@@ -443,20 +447,23 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         try:
             cutoff = pd.Timestamp(session.train_cutoff.value)
             end = train["timestamp"].searchsorted(cutoff, side="left")
-            store, train_source = feature_store(int(end))
+            store, has_popularity = feature_store(int(end))
             events, catalog = session.model_inputs(index.catalog, demo=source == "demo")
             # Как у U1, в матрице время без часового пояса, приведенное к UTC.
             features = store.build_online_features(events, pd.Timestamp(session.date.value), catalog)
             missing = {key: value for key, value in _RANKING_DEFAULTS.items() if key not in features}
             defaults = missing if ranker.include_exploration or ranker.resolve_substitutes else {}
             predictions = ranker.predict_and_size(features.assign(**defaults) if defaults else features)
-            cart = CartExplainer().format_cart_output(predictions, features, catalog)
+            explainer = CartExplainer(
+                history=[visit.items for visit in session.history], has_popularity=has_popularity
+            )
+            cart = explainer.format_cart_output(predictions, features, catalog)
         except (ValueError, TypeError, RuntimeError, OverflowError) as error:
             raise HTTPException(500, "Не удалось рассчитать рекомендации.") from error
         headers = {
             "X-Catalog-Source": source,
             "X-Model-Source": model_source,
-            "X-Train-Source": train_source,
+            "X-Train-Source": "empty" if end == 0 else "train",
             "X-Features-Source": "partial" if missing else "full",
             "X-History-Source": "events" if session.interest is not None else "purchases",
         }

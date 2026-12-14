@@ -164,6 +164,7 @@ class DemoApiTests(unittest.TestCase):
         self.assertEqual(headers["x-catalog-source"], "demo")
         self.assertEqual(headers["x-model-source"], "demo")
         self.assertEqual(headers["x-train-source"], "empty")
+        self.assertTrue(all(row["reason_tag"] == "model_score" for row in first["explore"]))
 
     def test_profile_only_uses_earlier_visits(self) -> None:
         """Оставляет пустые визиты и дробный интервал, скрывает текущую и будущую корзины."""
@@ -194,6 +195,7 @@ class DemoApiTests(unittest.TestCase):
         ])
         self.assertFalse(third["model_telemetry"]["is_cold_start"])
         self.assertEqual([row["sku"] for row in third["draft"]], [800])
+        self.assertEqual(third["draft"][0]["recommended_qty"], 2)
         self.assertIn("800", third["draft"][0]["sku_name"])
         self.assertTrue({row["sku"] for row in third["explore"]}.isdisjoint({900, 1000}))
         _, fresh = self.post("init", {})
@@ -332,6 +334,7 @@ class DemoApiTests(unittest.TestCase):
         self.assertEqual(headers["x-catalog-source"], "parquet")
         self.assertEqual(headers["x-train-source"], "train")
         self.assertEqual([row["sku"] for row in data["explore"]], [22])
+        self.assertEqual(data["explore"][0]["reason_tag"], "popular")
 
     def write_daily_train(self) -> None:
         """Записывает по одной покупке SKU 1, 2 и 3 в 08:00 UTC в первые три дня января."""
@@ -415,6 +418,56 @@ class DemoApiTests(unittest.TestCase):
         self.personas_path.with_name("cart_ranker.pkl").write_bytes(b"bad")
         self.post("init", {}, 500)
 
+    def test_same_name_does_not_hide_two_purchases(self) -> None:
+        """Разные SKU с одинаковым названием остаются в рекомендациях и после покупки."""
+        catalog = pd.DataFrame({
+            "sku": [101, 102], "sku_name": ["Молоко"] * 2,
+            "category": ["Молочные продукты"] * 2, "brand": ["Утро", "Ферма"],
+        })
+        catalog.to_parquet(self.personas_path.with_name("sku_catalog_clean.parquet"))
+        _, start = self.post("init", {})
+        self.assertEqual({row["sku"] for row in start["explore"]}, {101, 102})
+        order = {
+            "playground_session_id": start["playground_session_id"], "days_passed": 7,
+            "items": [{"sku": 101, "qty": 2}, {"sku": 102, "qty": 5}],
+        }
+        for _ in range(2):
+            _, state = self.post("purchase", order)
+            self.assertEqual({row["sku"]: row["recommended_qty"] for row in state["draft"]},
+                             {101: 2, 102: 5})
+
+    def test_alternating_brands_with_incomplete_features(self) -> None:
+        """При неполных признаках чередование марок видно из реальных корзин."""
+        catalog = pd.DataFrame({
+            "sku": [101, 102, 103, 104, 105, 106],
+            "sku_name": ["Молоко А", "Молоко Б", "Рис", "Хлеб", "Сок", "Чай"],
+            "category": ["Молоко", "Молоко", "Крупа", "Хлеб", "Сок", "Чай"],
+            "semantic_signature": ["молоко 3.2", "молоко 3.2", "рис", "хлеб", "сок", "чай"],
+        })
+        catalog.to_parquet(self.personas_path.with_name("sku_catalog_clean.parquet"))
+        _, state = self.post("init", {})
+        for sku in (101, 102, 101, 102):
+            _, state = self.post("purchase", {
+                "playground_session_id": state["playground_session_id"], "days_passed": 7,
+                "items": [{"sku": item, "qty": 1} for item in (sku, 103, 104, 105, 106)],
+            })
+        self.assertEqual({item["sku"] for item in state["draft"]}, {102, 103, 104, 105, 106})
+
+    def test_only_views_do_not_prove_popularity(self) -> None:
+        """Наличие событий train без покупок не подтверждает популярность товара."""
+        time = pd.Timestamp("2020-01-01")
+        keys = {"session_id": [1], "user_client_id": [42]}
+        pd.DataFrame({**keys, "session_start_ts": time, "split": "train"}).to_parquet(
+            self.personas_path.with_name("sessions_meta.parquet")
+        )
+        pd.DataFrame({**keys, "timestamp": time, "action_type": "view", "action_family": "view",
+                      "search_query": None, "sku": 101, "is_cart_add": 0}).to_parquet(
+            self.personas_path.with_name("events_sessionized.parquet")
+        )
+        _, state = self.post("init", {})
+        self.assertTrue(state["explore"])
+        self.assertNotIn("popular", {row["reason_tag"] for row in state["explore"]})
+
     def test_purchase_recalculates_edited_cart_and_hit_rate(self) -> None:
         """История учитывает исправления, а доля совпадений считается по SKU."""
         _, initial = self.post("init", {})
@@ -431,6 +484,7 @@ class DemoApiTests(unittest.TestCase):
             {"visit_number": 1, "date": first_date.isoformat(), "days_passed": 7, "items_count": 5},
         ])
         self.assertEqual([row["sku"] for row in second["draft"]], [101, 102])
+        self.assertEqual([row["recommended_qty"] for row in second["draft"]], [2, 3])
         self.assertEqual(set(second["draft"][0]), {
             "sku", "sku_name", "category", "recommended_qty", "pred_prob", "reason_tag", "reason_text",
         })
@@ -447,6 +501,7 @@ class DemoApiTests(unittest.TestCase):
         ])
         self.assertEqual(third["model_telemetry"]["last_visit_hit_rate"], 0.5)
         self.assertEqual([row["sku"] for row in third["draft"]], [102, 201])
+        self.assertEqual([row["recommended_qty"] for row in third["draft"]], [1, 3])
         self.assertEqual(third["draft"][1]["reason_tag"], "cycle")
 
     def test_profile_skus_stay_in_their_session(self) -> None:
