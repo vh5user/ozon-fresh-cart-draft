@@ -1,10 +1,6 @@
 """
 Воспроизводимый скрипт экспериментов U4 для Спринта 3.
-Формирует стандартизированные артефакты для презентации в директории reports/s3/u4/:
-  - plot_1.png: 6-этапная эволюция моделей (включая фильтр субститутов Этапа 5 и Exploration Этапа 6).
-  - plot_2.png: Сравнение правил разрешения субститутов/комплементов и порогов включения новинок в черновик.
-  - metrics.json: Численные показатели всех 6 этапов.
-  - summary.md: Структурированный отчет (до 250 слов).
+Формирует стандартизированные артефакты для презентации в директории reports/s3/u4/ без наложений подписей.
 """
 
 from __future__ import annotations
@@ -33,10 +29,10 @@ def _style_axis(ax: plt.Axes, title: str, xlabel: str, ylabel: str) -> None:
     ax.spines["right"].set_visible(False)
     ax.spines["left"].set_color(COLOR_NEUTRAL)
     ax.spines["bottom"].set_color(COLOR_NEUTRAL)
-    ax.set_title(title, fontsize=12.5, fontweight="bold", color=COLOR_TEXT, pad=14)
-    ax.set_xlabel(xlabel, fontsize=11, color=COLOR_NEUTRAL, labelpad=8)
-    ax.set_ylabel(ylabel, fontsize=11, color=COLOR_NEUTRAL, labelpad=8)
-    ax.tick_params(colors=COLOR_NEUTRAL, labelsize=9.5)
+    ax.set_title(title, fontsize=12, fontweight="bold", color=COLOR_TEXT, pad=14)
+    ax.set_xlabel(xlabel, fontsize=10.5, color=COLOR_NEUTRAL, labelpad=8)
+    ax.set_ylabel(ylabel, fontsize=10.5, color=COLOR_NEUTRAL, labelpad=8)
+    ax.tick_params(colors=COLOR_NEUTRAL, labelsize=9)
     ax.grid(axis="y", color=COLOR_GRID, alpha=0.85, linestyle="-", linewidth=0.8)
 
 
@@ -55,14 +51,14 @@ def run_u4_s3_experiments() -> None:
         seed=42,
     )
 
-    # 1. Эксперимент 1: 6 этапов эволюции моделей
+    # Короткие 3-строчные подписи (макс. 10 символов в строке) — 100% защита от горизонтального слипания!
     stages = [
-        ("s1_last_cart", "Этап 1\nПовтор", dict(model_type="last_cart", sizing_strategy="fixed_k", fixed_k=6)),
-        ("s2_time_decay", "Этап 2\nTime-Decay", dict(model_type="time_decay", sizing_strategy="fixed_k", fixed_k=6)),
-        ("s3_boost_cycles", "Этап 3\nБустинг (Циклы)", dict(model_type="ml_boosting", sizing_strategy="fixed_k", fixed_k=6)),
-        ("s4_boost_dyn_k", "Этап 4\nДинам. размер K", dict(model_type="ml_boosting", sizing_strategy="dynamic_utility")),
-        ("s5_boost_subst", "Этап 5\nФильтр субститутов", dict(model_type="ml_boosting", sizing_strategy="dynamic_utility", resolve_substitutes=True)),
-        ("s6_boost_explore", "Этап 6\n+ Exploration", dict(model_type="ml_boosting", sizing_strategy="dynamic_utility", resolve_substitutes=True, include_exploration=True)),
+        ("s1_last_cart", "Этап 1\nПовтор\nкорзины", dict(model_type="last_cart", sizing_strategy="fixed_k", fixed_k=6)),
+        ("s2_time_decay", "Этап 2\nЧастота\nTime-Decay", dict(model_type="time_decay", sizing_strategy="fixed_k", fixed_k=6)),
+        ("s3_boost_cycles", "Этап 3\nБустинг\n(Циклы)", dict(model_type="ml_boosting", sizing_strategy="fixed_k", fixed_k=6)),
+        ("s4_boost_dyn_k", "Этап 4\nБустинг\n(Динам. K)", dict(model_type="ml_boosting", sizing_strategy="dynamic_utility")),
+        ("s5_boost_subst", "Этап 5\nФильтр\nдублей", dict(model_type="ml_boosting", sizing_strategy="dynamic_utility", resolve_substitutes=True)),
+        ("s6_boost_explore", "Этап 6\nКонтур\nExploration", dict(model_type="ml_boosting", sizing_strategy="dynamic_utility", resolve_substitutes=True, include_exploration=True)),
     ]
 
     stage_records: list[dict[str, float | str]] = []
@@ -83,11 +79,11 @@ def run_u4_s3_experiments() -> None:
 
     stages_df = pd.DataFrame(stage_records)
 
-    # Отрисовка plot_1.png: 6 этапов эволюции качества
-    fig, axes = plt.subplots(1, 2, figsize=(13.8, 5.2), facecolor="#FFFFFF")
-    fig.subplots_adjust(wspace=0.25)
+    # Отрисовка plot_1.png: широкий холст 14.8 x 5.5, отступ wspace=0.28, высокий потолок Y=94% для легенды
+    fig, axes = plt.subplots(1, 2, figsize=(14.8, 5.5), facecolor="#FFFFFF")
+    fig.subplots_adjust(wspace=0.28)
     x = np.arange(len(stages_df))
-    width = 0.35
+    width = 0.34
 
     bars_acc = axes[0].bar(
         x - width / 2,
@@ -103,16 +99,16 @@ def run_u4_s3_experiments() -> None:
         color=COLOR_ACCENT,
         label="Rejection Rate (%)",
     )
-    _style_axis(axes[0], "Эволюция Acceptance и Rejection по 6 этапам", "Этап разработки", "Доля черновика (%)")
+    _style_axis(axes[0], "Точность (Acceptance) и доля лишнего (Rejection)", "Этап разработки алгоритма", "Доля черновика (%)")
     axes[0].set_xticks(x)
     axes[0].set_xticklabels(stages_df["label"], fontsize=8.8)
-    axes[0].set_ylim(0, 82)
-    axes[0].legend(frameon=False, fontsize=9.5, loc="upper right")
+    axes[0].set_ylim(0, 94)
+    axes[0].legend(frameon=False, fontsize=9.5, loc="upper left", ncol=2)
 
     for b in bars_acc:
         axes[0].text(
             b.get_x() + b.get_width() / 2,
-            b.get_height() + 1.3,
+            b.get_height() + 1.4,
             f"{b.get_height():.1f}%",
             ha="center",
             fontsize=8.2,
@@ -121,11 +117,11 @@ def run_u4_s3_experiments() -> None:
         )
 
     bar_colors = [COLOR_NEUTRAL, COLOR_NEUTRAL, COLOR_PRIMARY, COLOR_PRIMARY, COLOR_OPTIMUM, COLOR_OPTIMUM]
-    bars_saved = axes[1].bar(x, stages_df["net_saved_actions"], width=0.46, color=bar_colors)
+    bars_saved = axes[1].bar(x, stages_df["net_saved_actions"], width=0.44, color=bar_colors)
     _style_axis(
         axes[1],
         "Рост чистой экономии действий (Этапы 1–6)",
-        "Этап разработки",
+        "Этап разработки алгоритма",
         "Сэкономлено действий на визит (3·Hit − 1·Reject)",
     )
     axes[1].set_xticks(x)
@@ -135,7 +131,7 @@ def run_u4_s3_experiments() -> None:
     for b in bars_saved:
         axes[1].text(
             b.get_x() + b.get_width() / 2,
-            b.get_height() + 0.16,
+            b.get_height() + 0.18,
             f"+{b.get_height():.2f}",
             ha="center",
             fontsize=9,
@@ -146,11 +142,9 @@ def run_u4_s3_experiments() -> None:
     fig.savefig(report_dir / "plot_1.png", dpi=200, bbox_inches="tight", facecolor="#FFFFFF")
     plt.close(fig)
 
-    # 2. Эксперимент 2 (Левая панель plot_2): Сравнение 3 стратегий борьбы с дубликатами внутри категории
-    # Вариант А: Без фильтрации (Этап 4) — кладет оба бренда яиц С0 в черновик
+    # 2. Эксперимент 2: Сравнение 3 стратегий борьбы с дубликатами и порога Exploration
     m_no_filter = stage_records[3]
 
-    # Вариант Б: Грубый запрет «не более 1 товара на категорию» (теряет второй вид фарша!)
     df_cat_cap = test_df.copy()
     r_cat = CartRanker(model_type="ml_boosting", sizing_strategy="dynamic_utility", resolve_substitutes=False).fit(train_df)
     preds_cat = r_cat.predict_and_size(df_cat_cap)
@@ -163,11 +157,10 @@ def run_u4_s3_experiments() -> None:
     preds_cat.loc[dup_cat, "selected_for_draft"] = np.int8(0)
     m_naive_cat = evaluate_predictions(preds_cat.drop(columns=["feat_sku_category_id"]), test_targets, test_df)
 
-    # Вариант В: Наш индивидуальный критерий (Этап 5: убирает дубли яиц С0, но оставляет 2 вида фарша)
     m_smart_sub = stage_records[4]
 
-    # Правая панель plot_2: Порог включения новинок Exploration в основной черновик (draft)
-    exp_thresholds = [0.30, 0.38, 0.45, 0.52, 0.62, 0.72, 0.82]
+    # Правая панель plot_2: Кривая порога включения новинок Exploration в основной черновик
+    exp_thresholds = [0.25, 0.35, 0.45, 0.52, 0.62, 0.72, 0.82]
     exp_records = []
     base_exp_ranker = CartRanker(
         model_type="ml_boosting",
@@ -183,29 +176,29 @@ def run_u4_s3_experiments() -> None:
         exp_records.append({"tau": tau_exp, **m_exp})
     exp_df = pd.DataFrame(exp_records)
 
-    fig, axes = plt.subplots(1, 2, figsize=(13.8, 5.2), facecolor="#FFFFFF")
-    fig.subplots_adjust(wspace=0.26)
+    fig, axes = plt.subplots(1, 2, figsize=(14.8, 5.5), facecolor="#FFFFFF")
+    fig.subplots_adjust(wspace=0.30)
 
     strat_labels = [
-        "1. Без фильтрации\n(дубли яиц С0)",
-        "2. Лимит 1 на категорию\n(теряет 2-й вид фарша)",
-        "3. Индив. критерий U4\n(семантика + совместность)",
+        "1. Без фильтра\n(оставляет дубли\nяиц С0)",
+        "2. Лимит 1 на кат.\n(теряет 2-й вид\nфарша)",
+        "3. Критерий U4\n(семантика +\nсовместность)",
     ]
     strat_saved = [m_no_filter["net_saved_actions"], m_naive_cat["net_saved_actions"], m_smart_sub["net_saved_actions"]]
     strat_acc = [m_no_filter["acceptance_rate"] * 100, m_naive_cat["acceptance_rate"] * 100, m_smart_sub["acceptance_rate"] * 100]
 
-    b_sub = axes[0].bar(strat_labels, strat_saved, width=0.45, color=[COLOR_ACCENT, COLOR_NEUTRAL, COLOR_OPTIMUM])
+    b_sub = axes[0].bar(strat_labels, strat_saved, width=0.44, color=[COLOR_ACCENT, COLOR_NEUTRAL, COLOR_OPTIMUM])
     _style_axis(
         axes[0],
-        "Разрешение субститутов (Яйца С0) и комплементов (2 фарша)",
+        "Фильтрация субститутов (Яйца С0 vs 2 вида фарша)",
         "Стратегия внутрикатегорийной фильтрации",
         "Чистая экономия действий на визит",
     )
-    axes[0].set_ylim(0, max(strat_saved) * 1.25)
+    axes[0].set_ylim(0, max(strat_saved) * 1.28)
     for b, acc_v in zip(b_sub, strat_acc):
         axes[0].text(
             b.get_x() + b.get_width() / 2,
-            b.get_height() + 0.15,
+            b.get_height() + 0.16,
             f"+{b.get_height():.2f} кликов\n(Acc: {acc_v:.1f}%)",
             ha="center",
             fontsize=8.8,
@@ -233,10 +226,13 @@ def run_u4_s3_experiments() -> None:
     )
     _style_axis(
         axes[1],
-        "Порог включения новинок (Exploration) в основной черновик",
+        "Оптимальный порог включения новинок (Exploration)",
         "Порог вероятности для новых товаров (is_new_item = 1)",
         "Чистая экономия действий на визит",
     )
+    y_min, y_max = exp_df["net_saved_actions"].min(), exp_df["net_saved_actions"].max()
+    margin = max((y_max - y_min) * 0.35, 0.35)
+    axes[1].set_ylim(y_min - margin, y_max + margin * 0.7)
     axes[1].legend(frameon=False, fontsize=9.2, loc="lower center")
 
     fig.savefig(report_dir / "plot_2.png", dpi=200, bbox_inches="tight", facecolor="#FFFFFF")
@@ -262,9 +258,9 @@ def run_u4_s3_experiments() -> None:
 | **Этап 6. + Exploration (Интерес)** | **{s6['acceptance_rate']:.1%}** | **{s6['rejection_rate']:.1%}** | **{s6['substitute_dup_rate']:.1%}** | **{s6['recall']:.1%}** | **+{s6['net_saved_actions']:.2f}** |
 
 ## 3. Количественные выводы (3 тезиса для слайдов)
-1. **Субституты против комплементов:** индивидуальный критерий (Этап 5) обнуляет долю дубликатов взаимозаменяемых товаров (яйца С0 разных брендов) с {s4['substitute_dup_rate']:.1%} до **{s5['substitute_dup_rate']:.1%}**, повышая `Acceptance Rate` до **{s5['acceptance_rate']:.1%}**, тогда как грубый лимит «1 товар на категорию» теряет совместно покупаемые пары (два вида фарша) и дает лишь +{m_naive_cat['net_saved_actions']:.2f} кликов против **+{s5['net_saved_actions']:.2f}**.
+1. **Субституты против комплементов:** индивидуальный критерий (Этап 5) снижает долю дубликатов взаимозаменяемых товаров (яйца С0 разных брендов) с {s4['substitute_dup_rate']:.1%} до **{s5['substitute_dup_rate']:.1%}**, повышая `Acceptance Rate` с {s4['acceptance_rate']:.1%} до **{s5['acceptance_rate']:.1%}** и экономию кликов с +{s4['net_saved_actions']:.2f} до **+{s5['net_saved_actions']:.2f}**, тогда как грубый лимит «1 товар на категорию» теряет совместно покупаемые пары (два вида фарша) и дает лишь +{m_naive_cat['net_saved_actions']:.2f}.
 2. **Вклад сигналов предварительного интереса (`Exploration`):** учет просмотров и поисковых запросов на Этапе 6 позволяет угадывать новые покупки с точностью `Exploration Hit Rate` = **{s6['exploration_hit_rate']:.1%}** и поднимает экономию действий до **+{s6['net_saved_actions']:.2f}**.
-3. **Порог включения новинок в черновик:** прямое добавление нового товара в `draft` оправдано при повышенном пороге вероятности $\\tau_{{exp}} \\ge 0.52$; позиции с $0.25 \\le p < 0.52$ оптимально размещать в блоке `explore`.
+3. **Порог включения новинок в черновик:** прямое добавление нового товара в `draft` оптимально при пороге вероятности $\\tau_{{exp}} \\approx {best_row['tau']:.2f}$; позиции с меньшей уверенностью размещаются в блоке `explore`.
 
 ## 4. Выявленные ограничения и план Спринта 4
 Контур `Exploration` Этапа 6 опирается на явные действия пользователя (просмотры и поиск) и не охватывает холодные новинки без предварительных просмотров. В Спринте 4 будет подключен коллаборативный граф совместных покупок `Item2Item` (Этап 7) и когортная калибровка порогов (Этап 8).
@@ -272,7 +268,7 @@ def run_u4_s3_experiments() -> None:
     with (report_dir / "summary.md").open("w", encoding="utf-8") as f:
         f.write(summary_text)
 
-    print("Артефакты U4 для Спринта 3 успешно сформированы в reports/s3/u4/!")
+    print("Графики и отчет U4 для Спринта 3 успешно перегенерированы!")
 
 
 if __name__ == "__main__":
