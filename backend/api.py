@@ -14,7 +14,7 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, StrictInt, StrictStr
 
 from src.contracts import CONTRACT_SCHEMAS, validate_contract
 from src.data_and_personas import CatalogSearcher
@@ -89,29 +89,26 @@ _RANKING_DEFAULTS = {
 }
 
 
-class InitRequest(BaseModel):
+class InitRequest(BaseModel, extra="forbid"):
     """Пустой запрос создает нового покупателя."""
 
-    model_config = ConfigDict(strict=True, extra="forbid")
-    persona_id: str | None = None
-    visit_index: int = Field(default=1, ge=1)
+    persona_id: StrictStr | None = None
+    visit_index: StrictInt = 1
 
 
-class PurchaseItem(BaseModel):
+class PurchaseItem(BaseModel, extra="forbid"):
     """Позиция после правок покупателя."""
 
-    model_config = ConfigDict(strict=True, extra="forbid")
-    sku: int
-    qty: int = Field(ge=1)
+    sku: StrictInt
+    qty: StrictInt
 
 
-class PurchaseRequest(BaseModel):
+class PurchaseRequest(BaseModel, extra="forbid"):
     """Состав покупки и срок до следующего визита."""
 
-    model_config = ConfigDict(strict=True, extra="forbid")
-    playground_session_id: str = Field(min_length=1)
-    items: list[PurchaseItem] = Field(min_length=1)
-    days_passed: int = Field(ge=1)
+    playground_session_id: StrictStr
+    items: list[PurchaseItem]
+    days_passed: StrictInt
 
 
 @dataclass
@@ -267,6 +264,8 @@ def _read_profiles(path: Path) -> tuple[list[dict], dict[str, str]]:
 
 def _initial_session(request: InitRequest, personas_path: Path) -> _Session:
     """Берет дату текущего шага и только завершенные покупки профиля."""
+    if request.visit_index < 1:
+        raise HTTPException(422, "Номер визита должен быть положительным.")
     if request.persona_id is None:
         if request.visit_index != 1:
             raise HTTPException(422, "Для выбора визита укажите профиль.")
@@ -339,7 +338,10 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
     def get_personas() -> JSONResponse:
         """Отдает профили из файла или демонстрационный набор."""
         profiles, headers = _read_profiles(personas_path)
-        return JSONResponse(profiles, headers=headers)
+        try:
+            return JSONResponse(profiles, headers=headers)
+        except (ValueError, RecursionError):
+            raise HTTPException(500, "Не удалось загрузить профили.") from None
 
     @cache
     def load_artifacts() -> tuple[pd.DataFrame, CartRanker, str]:
@@ -414,6 +416,10 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
     def purchase(request: PurchaseRequest) -> JSONResponse:
         """Фиксирует покупку на прежнюю дату и выдает прогноз для следующего визита."""
         session_id = request.playground_session_id
+        if not session_id or not request.items:
+            raise HTTPException(422, "Укажите идентификатор сессии и непустую корзину.")
+        if request.days_passed < 1 or any(item.qty < 1 for item in request.items):
+            raise HTTPException(422, "Количество товара и число дней должны быть положительными.")
         with lock:
             current = sessions.get(session_id)
             if current is None:
@@ -432,7 +438,7 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             except (ValueError, OverflowError) as error:
                 raise HTTPException(422, "Дата следующего визита вне допустимого диапазона.") from error
 
-            items = [item.model_dump() for item in request.items]
+            items = [dict(item) for item in request.items]
             visit = _Visit(current.number, current.date, items, request.days_passed)
             next_session = replace(
                 current, number=current.number + 1, date=next_date, history=[*current.history, visit]

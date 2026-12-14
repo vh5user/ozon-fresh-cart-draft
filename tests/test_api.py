@@ -204,6 +204,9 @@ class DemoApiTests(unittest.TestCase):
         self.post("init", {"persona_id": "demo-core", "visit_index": 3}, 404)
         self.post("init", {"visit_index": 2}, 422)
         self.post("init", {"persona_id": "demo-core", "visit_index": True}, 422)
+        self.post("init", {"persona_id": "demo-core", "visit_index": 0}, 422)
+        self.post("init", {"persona_id": 1}, 422)
+        self.post("init", {"unknown": 1}, 422)
         self.personas_path.write_bytes(b"bad")
         self.post("init", {"persona_id": "demo-core"}, 500)
 
@@ -343,6 +346,10 @@ class DemoApiTests(unittest.TestCase):
         item = {"sku": 101, "qty": 1}
         request = {"playground_session_id": session["playground_session_id"], "days_passed": 1, "items": [item]}
         self.post("purchase", {**request, "playground_session_id": "unknown"}, 404)
+        self.post("purchase", {**request, "playground_session_id": ""}, 422)
+        self.post("purchase", {**request, "playground_session_id": 5}, 422)
+        self.post("purchase", {**request, "unknown": 1}, 422)
+        self.post("purchase", {**request, "items": [{**item, "unknown": 1}]}, 422)
         for value in (0, -1, 0.5, 1.0, True, "2", None):
             with self.subTest(value=value):
                 self.post("purchase", {**request, "days_passed": value}, 422)
@@ -513,6 +520,16 @@ class DemoApiTests(unittest.TestCase):
                 self.personas_path.write_text(json.dumps(profiles), encoding="utf-8")
                 self.assert_personas_error()
 
+    def test_reports_unserializable_profiles_as_json(self) -> None:
+        """Некорректный Unicode и переполнение числа дают JSON с описанием ошибки."""
+        for fields in (r'"title": "\ud800"', '"title": "test", "extra": 1e999'):
+            with self.subTest(fields=fields):
+                self.personas_path.write_text(
+                    '[{"persona_id":"p","description":"","user_client_id":1,"visits":[],' + fields + '}]',
+                    encoding="utf-8",
+                )
+                self.assert_personas_error()
+
     def test_reports_unreadable_file(self) -> None:
         """Проверяет отказ чтения, когда по пути находится каталог."""
         self.personas_path.mkdir()
@@ -523,6 +540,7 @@ class DemoApiTests(unittest.TestCase):
         status, headers, body = self.get("/api/personas")
         self.assertEqual(status, 500)
         self.assertNotEqual(headers.get("x-personas-source"), "demo")
+        self.assertTrue(headers["content-type"].startswith("application/json"))
         self.assertEqual(set(json.loads(body)), {"detail"})
         self.assertNotIn(str(self.personas_path), body)
         self.assertNotIn(self.personas_path.name, body)
