@@ -146,7 +146,7 @@ def _summary(m: Metrics) -> str:
 
 1. В контроле U3 убрал {m['control_substitute_leaders']} дублей. {s6_note}
 2. На этапе 6 поиск и просмотр объясняют {interest} из {total} карточек ({_percent(m['s6_interest_reason_share'])}).
-   Сюда входят знакомые товары и фоновые просмотры.
+   Поиск объясняет {m.get('s6_reason_search', 0)} карточек, просмотр без поиска еще {m.get('s6_reason_view', 0)}.
 3. Новые товары с сигналом интереса (is_new_item=1 и source_search=1) считаем отдельно.
    В черновике их {m['s6_draft_new_search']} из {m['s6_draft_cards']}, в рекомендациях {m['s6_explore_new_search']} из {m['s6_explore_cards']}.
 
@@ -210,7 +210,7 @@ def _plot(m: Metrics, path: Path) -> None:
         fontsize=10, color=green, fontweight="bold",
     )
     fig.text(
-        0.45, 0.04, f"Новинки с поиском в черновике ({m['s6_draft_new_search']}) и рекомендациях ({m['s6_explore_new_search']}).",
+        0.45, 0.04, f"Новинок по интересам в черновике {m['s6_draft_new_search']}, в рекомендациях {m['s6_explore_new_search']}.",
         fontsize=10, color=gray,
     )
     fig.savefig(path, dpi=200, bbox_inches="tight", facecolor="#FFFFFF")
