@@ -524,6 +524,67 @@ class DemoApiTests(unittest.TestCase):
         self.assertEqual([result["visit_number"] for result in results], [2, 3])
         self.assertEqual(len(results[-1]["history_summary"]), 2)
 
+    def test_purchase_retry_returns_last_result_without_recalculation(self) -> None:
+        """Перестановка позиций сохраняет покупку, изменение корзины или срока дает конфликт."""
+        _, state = self.post("init", {})
+        items = [{"sku": 101, "qty": 2}, {"sku": 102, "qty": 1}]
+        order = {"playground_session_id": state["playground_session_id"], "days_passed": 7,
+                 "expected_visit_number": state["visit_number"], "items": items}
+        headers, first = self.post("purchase", order)
+        self.post("purchase", {**order, "days_passed": 8}, 409)
+        self.post("purchase", {**order, "items": items[:1]}, 409)
+        self.post("purchase", {**order, "items": [items[0], {"sku": 102, "qty": 2}]}, 409)
+        with patch.object(FeatureStore, "build_online_features", side_effect=ValueError("test")):
+            replay_headers, replay = self.post("purchase", {**order, "items": items[::-1]})
+        self.assertEqual(replay, first)
+        self.assertEqual(replay_headers["x-model-source"], headers["x-model-source"])
+        _, second = self.post("purchase", {**order, "expected_visit_number": first["visit_number"]})
+        self.assertEqual(second["visit_number"], 3)
+        self.assertEqual(len(second["history_summary"]), 2)
+        self.post("purchase", order, 409)
+
+    def test_parallel_retries_record_one_purchase_per_session(self) -> None:
+        """Одновременные повторы не сдвигают дату дважды и не затрагивают другие сессии."""
+        _, first = self.post("init", {})
+        _, other = self.post("init", {})
+        order = {"playground_session_id": first["playground_session_id"], "days_passed": 2,
+                 "expected_visit_number": 1, "items": [{"sku": 101, "qty": 1}]}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.map(lambda data: self.post("purchase", data)[1], [order, order])
+        self.assertEqual(a, b)
+        self.assertEqual(len(a["history_summary"]), 1)
+        self.assertEqual(a["visit_number"], 2)
+        _, independent = self.post("purchase", {**order, "playground_session_id": other["playground_session_id"]})
+        self.assertEqual(independent["playground_session_id"], other["playground_session_id"])
+        self.assertEqual(independent["visit_number"], 2)
+
+    def test_failed_purchase_preserves_previous_retry(self) -> None:
+        """Неуспешный расчет не расходует номер визита и не затирает предыдущий ответ."""
+        _, state = self.post("init", {})
+        order = {"playground_session_id": state["playground_session_id"], "days_passed": 7,
+                 "expected_visit_number": 1, "items": [{"sku": 101, "qty": 1}]}
+        for invalid in (0, -1, True, 1.0, "1"):
+            with self.subTest(value=invalid):
+                self.post("purchase", {**order, "expected_visit_number": invalid}, 422)
+        next_order = {**order, "expected_visit_number": 2}
+        self.post("purchase", next_order, 409)
+        _, first = self.post("purchase", order)
+        with patch.object(CartRanker, "predict_and_size", side_effect=ValueError("test")):
+            self.post("purchase", next_order, 500)
+            self.assertEqual(self.post("purchase", order)[1], first)
+        self.assertEqual(self.post("purchase", next_order)[1]["visit_number"], 3)
+
+    def test_retry_excludes_profile_history_and_unguarded_purchases(self) -> None:
+        """Воспроизводится только последний ответ на покупку с указанным номером визита."""
+        _, state = self.post("init", {"persona_id": "demo-weekly", "visit_index": 2})
+        order = {"playground_session_id": state["playground_session_id"], "days_passed": 7,
+                 "items": [{"sku": 101, "qty": 2}, {"sku": 102, "qty": 1}]}
+        self.post("purchase", {**order, "expected_visit_number": 1}, 409)
+        self.post("purchase", {**order, "expected_visit_number": 2})
+        self.assertEqual(self.post("purchase", order)[1]["visit_number"], 4)
+        for stale in (2, 3):
+            self.post("purchase", {**order, "expected_visit_number": stale}, 409)
+
     def test_serves_personas_from_file(self) -> None:
         """Проверяет приоритет маршрута API и передачу профилей из файла."""
         profiles = [

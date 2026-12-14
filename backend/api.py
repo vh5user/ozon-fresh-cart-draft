@@ -105,11 +105,12 @@ class PurchaseItem(BaseModel, extra="forbid"):
 
 
 class PurchaseRequest(BaseModel, extra="forbid"):
-    """Состав покупки и срок до следующего визита."""
+    """Номер текущего визита позволяет безопасно повторить покупку после потери ответа."""
 
     playground_session_id: StrictStr
     items: list[PurchaseItem]
     days_passed: StrictInt
+    expected_visit_number: StrictInt | None = None
 
 
 @dataclass
@@ -142,6 +143,19 @@ class _Session:
     history: list[_Visit] = field(default_factory=list)
     draft_skus: set[int] = field(default_factory=set)
     interest: pd.DataFrame | None = None
+    last_purchase_response: JSONResponse | None = None
+
+    def replay_purchase(self, number: int, quantities: dict[int, int], days_passed: int) -> JSONResponse:
+        """Возвращает последний успешный ответ только при совпадении визита и покупки."""
+        if self.last_purchase_response is not None:
+            last = self.history[-1]
+            if (
+                number == last.number
+                and days_passed == last.days_passed
+                and quantities == {item["sku"]: item["qty"] for item in last.items}
+            ):
+                return self.last_purchase_response
+        raise HTTPException(409, "Номер визита не совпадает с текущим.")
 
     def model_inputs(self, catalog: pd.DataFrame, demo: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Объединяет прошлый интерес с одной записью на каждую купленную позицию."""
@@ -498,9 +512,16 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             current = sessions.get(session_id)
             if current is None:
                 raise HTTPException(404, "Сессия не найдена.")
-            skus = {item.sku for item in request.items}
-            if len(skus) != len(request.items):
+            quantities = {item.sku: item.qty for item in request.items}
+            if len(quantities) != len(request.items):
                 raise HTTPException(422, "Один товар указан несколько раз.")
+            expected = request.expected_visit_number
+            if expected is not None:
+                if expected < 1:
+                    raise HTTPException(422, "Номер визита должен быть положительным.")
+                if expected != current.number:
+                    return current.replay_purchase(expected, quantities, request.days_passed)
+            skus = set(quantities)
             index, source = catalog_index()
             unknown = skus.difference(index.catalog["sku"])
             if unknown and source == "demo":
@@ -515,10 +536,14 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             items = [dict(item) for item in request.items]
             visit = _Visit(current.number, current.date, items, request.days_passed)
             next_session = replace(
-                current, number=current.number + 1, date=next_date, history=[*current.history, visit]
+                current, number=current.number + 1, date=next_date, history=[*current.history, visit],
+                last_purchase_response=None,
             )
             hit_rate = len(skus & current.draft_skus) / len(skus)
-            return session_response(session_id, next_session, hit_rate)
+            response = session_response(session_id, next_session, hit_rate)
+            if expected is not None:
+                next_session.last_purchase_response = response
+            return response
 
     application.mount("/", StaticFiles(directory=frontend_dir, html=True), name="frontend")
 
