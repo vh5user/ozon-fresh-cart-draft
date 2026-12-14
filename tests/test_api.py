@@ -228,7 +228,9 @@ class DemoApiTests(unittest.TestCase):
         events["sku"] = events["sku"].astype("Int64")
         events["action_family"] = events["action_type"]
         events["is_cart_add"] = events["action_type"].eq("to_cart").astype("int8")
-        events["search_query"] = "сыр"
+        events["search_query"] = pd.Series("сыр", index=events.index, dtype="string").where(
+            events["action_type"] == "search"
+        )
         events.to_parquet(self.personas_path.with_name("events_sessionized.parquet"))
         meta = events.drop_duplicates("session_id")[["session_id", "user_client_id", "timestamp"]]
         meta = meta.rename(columns={"timestamp": "session_start_ts"})
@@ -246,6 +248,7 @@ class DemoApiTests(unittest.TestCase):
         self.assertEqual(online.call_count, 2)
         for i, call in enumerate(online.call_args_list):
             history = call.args[1]
+            self.assertIsInstance(history["search_query"].dtype, pd.StringDtype)
             interest = history.loc[history["is_cart_add"] == 0]
             self.assertEqual(interest["action_type"].tolist(), ["click", "view", "search", "favorite"])
             self.assertEqual(set(history["user_client_id"]), {7})
@@ -273,12 +276,29 @@ class DemoApiTests(unittest.TestCase):
         events.to_parquet(self.personas_path.with_name("events_sessionized.parquet"))
         with patch.object(FeatureStore, "build_online_features", autospec=True,
                           side_effect=FeatureStore.build_online_features) as online:
-            headers, _ = self.post("init", {"persona_id": "p"})
+            headers, first = self.post("init", {"persona_id": "p"})
             self.post("init", {})
         self.assertEqual(online.call_args_list[0].args[1]["search_query"].tolist(), ["сыр"])
         self.assertTrue(online.call_args_list[1].args[1].empty)
         self.assertEqual(headers["x-train-source"], "empty")
         self.assertEqual(headers["x-history-source"], "events")
+        self.assertTrue(first["model_telemetry"]["is_cold_start"])
+
+    def test_interest_candidate_ends_cold_start_without_a_purchase(self) -> None:
+        """Персональный кандидат от U2 завершает холодный старт даже без прошлых покупок."""
+        original = FeatureStore.build_online_features
+
+        def with_interest(
+            store: FeatureStore, events: pd.DataFrame, now: pd.Timestamp, catalog: pd.DataFrame
+        ) -> pd.DataFrame:
+            """Воспроизводит выдачу U2 с кандидатом из истории поиска."""
+            features = original(store, events, now, catalog)
+            features.loc[features["sku"] == 101, ["source_cold", "source_search"]] = [0, 1]
+            return features
+
+        with patch.object(FeatureStore, "build_online_features", with_interest):
+            _, state = self.post("init", {})
+        self.assertFalse(state["model_telemetry"]["is_cold_start"])
 
     def test_unserializable_recommendation_does_not_save_purchase(self) -> None:
         """Сбой сериализации не изменяет текущий визит и не раскрывает данные выдачи."""

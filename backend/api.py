@@ -82,6 +82,7 @@ _DEMO_CATALOG = [
     (302, "Чай", "Напитки"),
 ]
 
+_EVENT_DTYPES = {"sku": "Int64", "is_cart_add": "int8", "search_query": "string"}
 _RANKING_DEFAULTS = {
     "feat_u2s_view_count": 0,
     "feat_u2s_search_hits": 0,
@@ -165,7 +166,7 @@ class _Session:
             for visit in self.history for item in visit.items
         ]
         events = pd.DataFrame(rows, columns=CONTRACT_SCHEMAS["events_sessionized"]).astype(
-            {"sku": "Int64", "is_cart_add": "int8", "timestamp": "datetime64[ns]"}
+            {**_EVENT_DTYPES, "timestamp": "datetime64[ns]"}
         )
         known = events["sku"].isin(catalog["sku"])
         if demo and not known.all():
@@ -423,7 +424,7 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
                 columns=CONTRACT_SCHEMAS["events_sessionized"],
                 filter=owner & actions & (ds.field("is_cart_add") == 0),
             )
-            events = table.to_pandas().astype({"sku": "Int64", "is_cart_add": "int8"})
+            events = table.to_pandas().astype(_EVENT_DTYPES)
             events["timestamp"] = pd.to_datetime(events["timestamp"], utc=True).dt.tz_localize(None)
             return events
         except (OSError, ValueError, TypeError, OverflowError) as error:
@@ -469,7 +470,9 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         }
         if defaults:
             headers["X-Feature-Defaults"] = ",".join(defaults)
-        return _Recommendations(cart, headers, ranker.model_type, events.empty)
+        # Сам факт поиска еще не означает, что U2 нашел персональные товары.
+        personal = features["source_habit"].eq(1) | features["source_search"].eq(1)
+        return _Recommendations(cart, headers, ranker.model_type, not personal.any())
 
     def session_response(session_id: str, session: _Session, hit_rate: float = 0.0) -> JSONResponse:
         """Сохраняет состояние только после успешной сериализации выдачи."""
