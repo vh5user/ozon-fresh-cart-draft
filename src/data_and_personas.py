@@ -206,6 +206,44 @@ def build_tables(
 
 
 
+def category_pair_statistics(sessions: pd.DataFrame, targets: pd.DataFrame, catalog: pd.DataFrame) -> pd.DataFrame:
+    """Считает пересечение визитов по неупорядоченным парам внутри категории на train.
+
+    Совместное добавление имеет приоритет. При отсутствии общих визитов пересечение
+    интервалов от первого до последнего добавления означает A–B–A или B–A–B.
+    Одна смена товара не считается устойчивым чередованием.
+    """
+    train = sessions.loc[sessions["split"].eq("train"), [*KEYS, "session_start_ts"]]
+    rows = targets.loc[targets["target"].eq(1), [*KEYS, "sku"]].drop_duplicates()
+    rows = rows.merge(train, on=KEYS, validate="many_to_one")
+    rows = rows.merge(catalog[["sku", "category", "semantic_signature"]], on="sku", validate="many_to_one")
+    rows = rows.loc[rows["category"].notna() & rows["category"].ne("Без категории")]
+    group = ["user_client_id", "category"]
+    keys = [*group, "sku_a", "sku_b"]
+
+    def pairs_of(frame: pd.DataFrame, by: list[str]) -> pd.DataFrame:
+        """Одна строка на пару разных SKU без зеркального повтора."""
+        pairs = frame.merge(frame, on=by, suffixes=("_a", "_b"))
+        return pairs.loc[pairs["sku_a"] < pairs["sku_b"]].copy()
+
+    history = rows.groupby([*group, "sku"], as_index=False).agg(
+        visits=("session_id", "size"), start=("session_start_ts", "min"), end=("session_start_ts", "max"),
+        signature=("semantic_signature", "first"))
+    pairs = pairs_of(history, group)
+    visit = [*group, "session_id"]
+    together = pairs_of(rows[[*visit, "sku"]], visit).groupby(keys).size().rename("both_visits")
+    pairs = pairs.join(together, on=keys)
+    pairs["both_visits"] = pairs["both_visits"].fillna(0).astype("int64")
+    pairs["either_visits"] = pairs["visits_a"] + pairs["visits_b"] - pairs["both_visits"]
+    pairs["cooccurrence"] = pairs["both_visits"] / pairs["either_visits"]
+    pairs["same_signature"] = pairs["signature_a"].eq(pairs["signature_b"])
+    overlap = pairs["start_a"].lt(pairs["end_b"]) & pairs["start_b"].lt(pairs["end_a"])
+    pairs["relation"] = np.select([pairs["both_visits"].gt(0), overlap],
+                                  ["joint", "alternating"], default="insufficient")
+    return pairs[[*keys, "visits_a", "visits_b", "both_visits", "either_visits", "cooccurrence",
+                  "same_signature", "relation"]].reset_index(drop=True)
+
+
 def regular_cycles(history: pd.DataFrame) -> pd.DataFrame:
     """Ищет повторяющиеся SKU: >=4 интервала, >=21 дня истории, недавнее добавление.
 
@@ -362,3 +400,63 @@ class CatalogSearcher:
                              + self.names.loc[matches.index].eq(text).astype(int) * 2
                              + self.names.loc[matches.index].str.startswith(text).astype(int))
         return found.sort_values(["priority", "sku"], ascending=[False, True]).head(limit).drop(columns="priority").to_dict("records")
+
+
+def _match_queries(searches: pd.DataFrame, first: pd.DataFrame, searcher: CatalogSearcher) -> pd.DataFrame:
+    """Связывает запрос без SKU с возможными товарами того же пользователя.
+
+    Как в поиске по каталогу, нужны все фрагменты запроса. Для статистики
+    проверяем совпадение без обрезки выдачи. Один запрос может подойти нескольким SKU.
+    """
+    searches = searches.copy()
+    searches["query"] = searcher._normalize(searches["search_query"])
+    searches = searches.loc[searches["query"].ne(""), [*KEYS, "timestamp", "action_type", "query"]]
+    # Сравниваем только с товарами пользователя, сохраняя кратность событий после отбора.
+    keys = ["user_client_id", "query"]
+    products = first.groupby("user_client_id")["sku"].agg(list).to_dict()
+    index = dict(zip(searcher.catalog["sku"], searcher.index))
+    matches = []
+    for user, query in searches[keys].drop_duplicates().itertuples(index=False, name=None):
+        words = query.split()
+        for sku in products.get(user, []):
+            text = index.get(sku, "")
+            if all(word in text for word in words):
+                matches.append((user, query, sku))
+    if not matches:
+        return searches.iloc[:0].drop(columns="query").assign(sku=np.int64(0))
+    return searches.merge(pd.DataFrame(matches, columns=[*keys, "sku"]), on=keys).drop(columns="query")
+
+
+def interest_before_first_add(
+    events: pd.DataFrame, sessions: pd.DataFrame, searcher: CatalogSearcher,
+) -> pd.DataFrame:
+    """Считает интерес до первого добавления каждой пары пользователь–SKU на train.
+
+    В *_count попадают только прошлые визиты. Сигналы внутри целевого визита
+    до первого добавления хранятся отдельно и недоступны на момент прогноза.
+    """
+    train = sessions.loc[sessions["split"].eq("train"), [*KEYS, "session_start_ts"]]
+    columns = [*KEYS, "sku", "timestamp"]
+    adds = events.loc[events["is_cart_add"].eq(1), columns].merge(train, on=KEYS, validate="many_to_one")
+    user_sku = ["user_client_id", "sku"]
+    first = adds.sort_values("timestamp", kind="stable").drop_duplicates(user_sku).reset_index(drop=True)
+    first = first.rename(columns={"timestamp": "first_add_ts", "session_id": "first_session_id"})
+    first["sku"] = first["sku"].astype("int64")
+
+    actions = ("view", "click", "favorite", "search")
+    mask = events["session_id"].isin(train["session_id"]) & events["action_type"].isin(actions)
+    direct = events.loc[mask & events["sku"].notna(), [*columns, "action_type"]]
+    queries = events.loc[mask & events["action_type"].eq("search") & events["sku"].isna(),
+                         [*KEYS, "timestamp", "action_type", "search_query"]]
+    matches = _match_queries(queries, first, searcher)
+    signals = pd.concat([direct, matches], ignore_index=True)
+    linked = signals.merge(first, on=user_sku, validate="many_to_one")
+    linked = linked.loc[linked["timestamp"].lt(linked["first_add_ts"])]
+    same = linked["session_id"].eq(linked["first_session_id"])
+    past = ~same & linked["timestamp"].lt(linked["session_start_ts"])
+    for suffix, window in [("count", past), ("same_session_count", same)]:
+        counts = linked.loc[window].groupby([*user_sku, "action_type"]).size().unstack(fill_value=0)
+        counts = counts.reindex(columns=actions, fill_value=0).add_suffix("_" + suffix)
+        first = first.join(counts, on=user_sku)
+        first[counts.columns] = first[counts.columns].fillna(0).astype("int64")
+    return first
