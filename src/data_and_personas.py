@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -14,6 +17,68 @@ from src.contracts import validate_contract
 ACTIONS = {"click", "favorite", "search", "to_cart", "view"}
 EVENT_COLUMNS = ["user_client_id", "timestamp", "action_family", "action_type", "search_query", "sku", "is_cart_add"]
 KEYS = ["session_id", "user_client_id"]
+
+
+def _normalized_text(value: object) -> str:
+    """Нормализация регистра, ё и пробелов без изменения смысла текста."""
+    return "" if pd.isna(value) else " ".join(str(value).casefold().replace("ё", "е").split())
+
+
+def _semantic_text(value: object) -> str:
+    """Канонизирует единицы массы/объема и пунктуацию, сохраняет числа и признаки."""
+    text = _normalized_text(value)
+
+    def measure(match: re.Match) -> str:
+        """Приводит величины к граммам и миллилитрам."""
+        number = Decimal(match[1].replace(",", "."))
+        unit = match[2]
+        if unit in {"кг", "л"}:
+            number *= 1000
+        unit = "г" if unit in {"кг", "г"} else "мл"
+        return f"{format(number.normalize(), 'f')} {unit}"
+
+    text = re.sub(r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(кг|мл|г|л)\b", measure, text)
+    text = re.sub(r"(?<=\d),(?=\d)", ".", text)
+    text = re.sub(r"(\d)\s*шт(?:ук[аи]?)?\b", r"\1 шт", text)
+    if re.search(r"\bяйц[ао]\b", text):
+        text = re.sub(r"\bяйцо\b", "яйца", text)
+        text = re.sub(r"\b(курин|перепелин)ое\b", r"\1ые", text)
+        text = re.sub(r"\b[cс][оo0]\b", "с0", text)
+        text = re.sub(r"\bc([12])\b", r"с\1", text)
+    return " ".join(re.findall(r"\d+(?:\.\d+)?\s*%|[\w]+(?:[.\-/][\w]+)*|[+×]", text)).replace(" %", "%")
+
+
+def enrich_catalog(catalog: pd.DataFrame) -> pd.DataFrame:
+    """Добавляет консервативную сигнатуру без бренда и стабильный semantic_group (int64).
+
+    semantic_core — тип и первое слово названия без бренда; semantic_attributes —
+    остальные токены, включая состав, жирность, сорт и фасовку. Совпадение означает
+    кандидатов в субституты, не доказанную заменяемость. Синонимы не объединяются.
+    U2 может перенести semantic_group в feat_sku_semantic_group. Пустое название
+    получает индивидуальную сигнатуру SKU и не объединяется с другими товарами.
+    """
+    validate_contract(catalog, "sku_catalog_clean")
+    if catalog["sku"].isna().any() or catalog["sku"].duplicated().any():
+        raise ValueError("Каталог должен содержать уникальные непустые SKU.")
+    result = catalog.copy()
+    brands = result.get("brand", pd.Series("", index=result.index)).fillna("")
+    types = result.get("type", pd.Series("", index=result.index)).fillna("")
+    records = []
+    for sku, name, category, brand, product_type in zip(result["sku"], result["sku_name"], result["category"], brands, types):
+        text, brand_text = _semantic_text(name), _semantic_text(brand)
+        if brand_text and brand_text != "нет бренда":
+            text = (" " + text + " ").replace(" " + brand_text + " ", " ")
+        tokens = text.split()
+        core = " ".join(dict.fromkeys([*_semantic_text(product_type).split(), *tokens[:1]]))
+        attributes = " ".join(sorted(tokens[1:]))
+        signature = json.dumps([_normalized_text(category), core, attributes] if tokens else ["sku", int(sku)], ensure_ascii=False)
+        group = int.from_bytes(hashlib.blake2b(signature.encode(), digest_size=8).digest(), "big") & ((1 << 63) - 1)
+        records.append((core, attributes, signature, group))
+    columns = ["semantic_core", "semantic_attributes", "semantic_signature", "semantic_group"]
+    result[columns] = pd.DataFrame(records, columns=columns, index=result.index).astype({"semantic_group": "int64"})
+    if result.groupby("semantic_group")["semantic_signature"].nunique().gt(1).any():
+        raise ValueError("Обнаружена коллизия идентификаторов семантических групп.")
+    return result
 
 
 def inspect_raw_data(raw_data_dir: str | Path) -> pd.DataFrame:
@@ -81,7 +146,12 @@ def load_raw_data(
         raise ValueError("Выборка пользователей пуста.")
     events = pd.concat(chunks, ignore_index=True)
     events.attrs = {"sampled_raw_rows": sampled_rows, "removed_invalid_rows": invalid_rows}
-    catalog = pd.read_parquet(root / "product_information").rename(
+    return events, load_catalog(root), inventory
+
+
+def load_catalog(raw_data_dir: str | Path) -> pd.DataFrame:
+    """Читает полный справочник независимо от выборки пользователей."""
+    catalog = pd.read_parquet(Path(raw_data_dir) / "product_information").rename(
         columns={"item_id": "sku", "name": "sku_name", "category_name": "category"})
     sku = pd.to_numeric(catalog["sku"], errors="coerce")
     catalog = catalog.loc[sku.gt(0) & sku.mod(1).eq(0)].copy()
@@ -89,8 +159,7 @@ def load_raw_data(
     catalog = catalog.drop_duplicates("sku").sort_values("sku", ignore_index=True)
     catalog["sku_name"] = catalog["sku_name"].astype("string").fillna("Товар " + catalog["sku"].astype(str))
     catalog["category"] = catalog["category"].astype("string").fillna("Без категории")
-    validate_contract(catalog, "sku_catalog_clean")
-    return events, catalog, inventory
+    return enrich_catalog(catalog)
 
 
 def sessionize_events(events_df: pd.DataFrame, gap_minutes: float = 60) -> pd.DataFrame:
@@ -282,11 +351,14 @@ class CatalogSearcher:
         text = self._normalize(pd.Series([query])).iloc[0]
         if not text or limit == 0:
             return []
-        match = pd.Series(True, index=self.catalog.index)
-        for word in text.split():
-            match &= self.index.str.contains(word, regex=False)
-        found = self.catalog.loc[match, ["sku", "sku_name", "category"]].copy()
+        # Длинный фрагмент обычно сильнее сужает выдачу по полному справочнику.
+        matches = self.index
+        for word in sorted(set(text.split()), key=lambda word: (-len(word), word)):
+            matches = matches.loc[matches.str.contains(word, regex=False)]
+            if matches.empty:
+                return []
+        found = self.catalog.loc[matches.index, ["sku", "sku_name", "category"]].copy()
         found["priority"] = (found["sku"].astype(str).eq(text).astype(int) * 3
-                             + self.names.loc[match].eq(text).astype(int) * 2
-                             + self.names.loc[match].str.startswith(text).astype(int))
+                             + self.names.loc[matches.index].eq(text).astype(int) * 2
+                             + self.names.loc[matches.index].str.startswith(text).astype(int))
         return found.sort_values(["priority", "sku"], ascending=[False, True]).head(limit).drop(columns="priority").to_dict("records")

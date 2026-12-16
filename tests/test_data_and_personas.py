@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from src.data_and_personas import (
-    ACTIONS, CatalogSearcher, build_tables, clean_events, inspect_raw_data,
+    ACTIONS, CatalogSearcher, build_tables, clean_events, enrich_catalog, inspect_raw_data,
     load_raw_data, run_data_pipeline, select_personas, sessionize_events, regular_cycles,
 )
 
@@ -40,6 +40,26 @@ def profile_fixture() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 
 
 class DataTests(unittest.TestCase):
+    def test_semantics_ignore_brand_but_keep_composition_grade_and_size(self) -> None:
+        catalog = pd.DataFrame([
+            (1, "Яйцо куриное СО, 10 шт., Ферма", "Ферма", "Яйца"),
+            (2, "Яйца Марка куриные C0 10 штук", "Марка", "Яйца"),
+            (3, "Яйца куриные С1 10 шт", None, "Яйца"),
+            (4, "Молоко 2,5%, 1 л", None, "Молоко"),
+            (5, "Молоко 1000мл 2.5 %", None, "Молоко"),
+            (6, "Молоко 3,2%, 1 л", None, "Молоко"),
+            (7, "Молоко 2,5%, 500 мл", None, "Молоко"),
+            (8, "Фарш из индейки", None, "Фарш"),
+            (9, "Фарш из говядины", None, "Фарш"),
+            (10, "", None, "Фарш"), (11, None, None, "Фарш"),
+        ], columns=["sku", "sku_name", "brand", "category"])
+        enriched = enrich_catalog(catalog).set_index("sku")
+        self.assertEqual(enriched.loc[1, "semantic_signature"], enriched.loc[2, "semantic_signature"])
+        self.assertEqual(enriched.loc[4, "semantic_group"], enriched.loc[5, "semantic_group"])
+        self.assertEqual(enriched["semantic_group"].nunique(), 9)
+        shuffled = enrich_catalog(catalog.iloc[::-1]).set_index("sku").sort_index()
+        pd.testing.assert_frame_equal(enriched, shuffled)
+
     def test_cleaning_preserves_search_unknown_sku_and_repeated_events(self) -> None:
         raw = raw_events([(17, "2024-03-01 10:00", "search", None),
                           (17, "2024-03-01T13:00:00+03:00", "to_cart", 999),
@@ -149,6 +169,9 @@ class DataTests(unittest.TestCase):
                     frame.to_parquet(directory / "part.parquet", index=False)
             run_data_pipeline(str(raw), str(processed), val_start="2024-04-01", test_start="2024-04-20")
             self.assertEqual(len(list(processed.glob("*.parquet"))), 4)
+            products = pd.read_parquet(processed / "sku_catalog_clean.parquet")
+            self.assertTrue(products["semantic_signature"].notna().all())
+            self.assertEqual(str(products["semantic_group"].dtype), "int64")
             events = pd.read_parquet(processed / "events_sessionized.parquet")
             actual = pd.read_parquet(processed / "session_targets.parquet")
             self.assertEqual(str(events.is_cart_add.dtype), "int8")
