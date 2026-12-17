@@ -4,16 +4,24 @@ import json
 import socket
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.client import HTTPConnection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+from unittest.mock import patch
+from urllib.parse import quote
 
+import pandas as pd
 import uvicorn
 
 from backend.api import create_app
+from src.contracts import generate_synthetic_benchmark, validate_api_session_response
+from src.explainer import CartExplainer
+from src.feature_store import FeatureStore
+from src.modeling_and_eval import CartRanker
 
 
 class DemoApiTests(unittest.TestCase):
@@ -56,15 +64,32 @@ class DemoApiTests(unittest.TestCase):
         thread.join(timeout=5)
         self.assertFalse(thread.is_alive(), "HTTP-сервер продолжает работать")
 
-    def get(self, path: str) -> tuple[int, dict[str, str], str]:
+    def request(self, path: str, payload: dict | None = None) -> tuple[int, dict[str, str], str]:
         """Отправляет HTTP-запрос и читает ответ."""
         with closing(HTTPConnection("127.0.0.1", self.port, timeout=5)) as connection:
-            connection.request("GET", path)
+            if payload is None:
+                connection.request("GET", path)
+            else:
+                connection.request("POST", path, json.dumps(payload), {"Content-Type": "application/json"})
             response = connection.getresponse()
             headers = {key.lower(): value for key, value in response.getheaders()}
             body = response.read().decode("utf-8")
 
             return response.status, headers, body
+
+    def get(self, path: str) -> tuple[int, dict[str, str], str]:
+        """Читает ответ на GET."""
+        return self.request(path)
+
+    def post(self, endpoint: str, data: dict, expected: int = 200) -> tuple[dict[str, str], dict]:
+        """Проверяет HTTP-статус и контракт успешного ответа."""
+        status, headers, body = self.request("/api/session/" + endpoint, data)
+        self.assertEqual(status, expected, body)
+        response = json.loads(body)
+        if expected == 200:
+            validate_api_session_response(response)
+            self.assertEqual(response["model_telemetry"]["draft_size"], len(response["draft"]))
+        return headers, response
 
     def get_personas(self) -> tuple[dict[str, str], list[dict]]:
         """Читает успешный ответ со списком профилей."""
@@ -85,6 +110,555 @@ class DemoApiTests(unittest.TestCase):
         status, _, body = self.get("/app.js")
         self.assertEqual(status, 200)
         self.assertEqual(body, "window.demoLoaded = true;")
+
+    def test_search_uses_local_index_and_limit(self) -> None:
+        """Находит товары по бренду и сохраняет индекс между запросами."""
+        path = self.personas_path.with_name("sku_catalog_clean.parquet")
+        catalog = pd.DataFrame({
+            "sku": [22, 11],
+            "sku_name": ["Сыр", "Молоко"],
+            "category": ["Продукты", "Продукты"],
+            "brand": ["Ферма", "Ферма"],
+        })
+        catalog.to_parquet(path)
+        url = "/api/catalog/search?q=" + quote("ФЕРМА")
+        status, headers, body = self.get(url + "&limit=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["x-catalog-source"], "parquet")
+        self.assertEqual(json.loads(body), [{"sku": 11, "sku_name": "Молоко", "category": "Продукты"}])
+        catalog.iloc[:1].to_parquet(path)
+        self.assertEqual([row["sku"] for row in json.loads(self.get(url)[2])], [11, 22])
+        self.assertEqual(self.get(url + "&limit=-1")[0], 422)
+
+    def test_search_marks_demo_catalog(self) -> None:
+        """При отсутствии файла молоко можно найти в демонстрационном каталоге."""
+        status, headers, body = self.get("/api/catalog/search?q=" + quote("молоко"))
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["x-catalog-source"], "demo")
+        self.assertIn("молоко", json.loads(body)[0]["sku_name"].lower())
+        self.assertEqual(json.loads(self.get("/api/catalog/search?q=xyz")[2]), [])
+
+    def test_invalid_catalog_does_not_enable_demo(self) -> None:
+        """Поврежденный каталог дает ошибку загрузки."""
+        self.personas_path.with_name("sku_catalog_clean.parquet").write_bytes(b"bad")
+        status, headers, _ = self.get("/api/catalog/search?q=xyz")
+        self.assertEqual(status, 500)
+        self.assertNotEqual(headers.get("x-catalog-source"), "demo")
+
+    def test_empty_start_and_distinct_sessions(self) -> None:
+        """Новый покупатель получает свой ID и выдачу без покупок."""
+        headers, first = self.post("init", {})
+        _, second = self.post("init", {})
+        self.assertTrue(first["playground_session_id"].strip())
+        self.assertNotEqual(first["playground_session_id"], second["playground_session_id"])
+        self.assertEqual(first["visit_number"], 1)
+        self.assertEqual(first["history_summary"], [])
+        self.assertEqual(first["draft"], [])
+        self.assertEqual(set(first["explore"][0]), {
+            "sku", "sku_name", "category", "pred_prob", "reason_tag", "reason_text",
+        })
+        self.assertEqual(first["model_telemetry"], {
+            "model_version": "time_decay", "draft_size": 0,
+            "is_cold_start": True, "last_visit_hit_rate": 0.0,
+        })
+        self.assertEqual(headers["x-catalog-source"], "demo")
+        self.assertEqual(headers["x-model-source"], "demo")
+        self.assertEqual(headers["x-train-source"], "empty")
+        self.assertTrue(all(row["reason_tag"] == "model_score" for row in first["explore"]))
+
+    def test_profile_only_uses_earlier_visits(self) -> None:
+        """Оставляет пустые визиты и дробный интервал, скрывает текущую и будущую корзины."""
+        visits = [
+            {"visit_index": 1, "timestamp": "2026-10-01T10:00:00Z", "days_since_prev": 0, "items": []},
+            {"visit_index": 2, "timestamp": "2026-10-01T19:00:00+03:00", "days_since_prev": 0.25,
+             "items": [{"sku": 800, "qty": 2}]},
+            {"visit_index": 3, "timestamp": "2026-10-02T16:00:00", "days_since_prev": 1,
+             "items": [{"sku": 900, "qty": 3}]},
+            {"visit_index": 4, "timestamp": "2026-10-03T16:00:00", "days_since_prev": 1,
+             "items": [{"sku": 1000, "qty": 1}]},
+        ]
+        profile = {"persona_id": "p", "user_client_id": "customer", "title": "Профиль",
+                   "description": "", "visits": visits}
+        self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
+        _, first = self.post("init", {"persona_id": "p"})
+        self.assertEqual(first["visit_number"], 1)
+        self.assertTrue(first["model_telemetry"]["is_cold_start"])
+        _, empty = self.post("init", {"persona_id": "p", "visit_index": 2})
+        self.assertTrue(empty["model_telemetry"]["is_cold_start"])
+        headers, third = self.post("init", {"persona_id": "p", "visit_index": 3})
+        self.assertEqual(headers["x-history-source"], "purchases")
+        self.assertEqual(third["visit_number"], 3)
+        self.assertEqual(third["current_virtual_date"], "2026-10-02T16:00:00")
+        self.assertEqual(third["history_summary"], [
+            {"visit_number": 1, "date": "2026-10-01T10:00:00+00:00", "days_passed": 0.25, "items_count": 0},
+            {"visit_number": 2, "date": "2026-10-01T19:00:00+03:00", "days_passed": 1, "items_count": 2},
+        ])
+        self.assertFalse(third["model_telemetry"]["is_cold_start"])
+        self.assertEqual([row["sku"] for row in third["draft"]], [800])
+        self.assertEqual(third["draft"][0]["recommended_qty"], 2)
+        self.assertIn("800", third["draft"][0]["sku_name"])
+        self.assertTrue({row["sku"] for row in third["explore"]}.isdisjoint({900, 1000}))
+        _, fresh = self.post("init", {})
+        self.assertNotIn(800, [row["sku"] for row in fresh["explore"]])
+
+    def test_profile_keeps_past_interest_and_only_confirmed_purchases(self) -> None:
+        """Сдвиг времени не открывает чужие события и продолжение реального профиля."""
+        visits = [
+            {"visit_index": 1, "timestamp": "2026-02-01T10:00:00+03:00", "days_since_prev": 0,
+             "items": [{"sku": 101, "qty": 2}]},
+            {"visit_index": 2, "timestamp": "2026-02-08T10:00:00+03:00", "days_since_prev": 7,
+             "items": [{"sku": 203, "qty": 1}]},
+        ]
+        profile = {"persona_id": "p", "user_client_id": 7, "title": "Профиль",
+                   "description": "", "visits": visits}
+        self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
+        rows = [
+            (7, 40, "01-31 06:00", "click", 102),
+            (7, 41, "02-01 07:00", "view", 201),
+            (7, 41, "02-01 07:01", "search", None),
+            (7, 41, "02-01 07:02", "favorite", 201),
+            (7, 41, "02-01 07:03", "to_cart", 101),
+            (8, 42, "02-01 07:04", "view", 202),
+            (7, 43, "02-08 07:00", "view", 203),
+            (7, 43, "02-08 07:01", "to_cart", 203),
+            (7, 44, "02-15 07:00", "favorite", 301),
+        ]
+        events = pd.DataFrame(rows, columns=["user_client_id", "session_id", "timestamp", "action_type", "sku"])
+        events["timestamp"] = pd.to_datetime("2026-" + events["timestamp"], utc=True)
+        events["sku"] = events["sku"].astype("Int64")
+        events["action_family"] = events["action_type"]
+        events["is_cart_add"] = events["action_type"].eq("to_cart").astype("int8")
+        events["search_query"] = pd.Series("сыр", index=events.index, dtype="string").where(
+            events["action_type"] == "search"
+        )
+        events.to_parquet(self.personas_path.with_name("events_sessionized.parquet"))
+        meta = events.drop_duplicates("session_id")[["session_id", "user_client_id", "timestamp"]]
+        meta = meta.rename(columns={"timestamp": "session_start_ts"})
+        meta["split"] = ["train", "val", "val", "test", "test"]
+        meta.to_parquet(self.personas_path.with_name("sessions_meta.parquet"))
+        with patch.object(FeatureStore, "build_online_features", autospec=True,
+                          side_effect=FeatureStore.build_online_features) as online, patch.object(
+            FeatureStore, "fit", autospec=True, side_effect=FeatureStore.fit
+        ) as fit:
+            headers, first = self.post("init", {"persona_id": "p", "visit_index": 2})
+            later, _ = self.post("purchase", {
+                "playground_session_id": first["playground_session_id"], "days_passed": 8,
+                "items": [{"sku": 102, "qty": 3}],
+            })
+        self.assertEqual(online.call_count, 2)
+        for i, call in enumerate(online.call_args_list):
+            history = call.args[1]
+            self.assertIsInstance(history["search_query"].dtype, pd.StringDtype)
+            interest = history.loc[history["is_cart_add"] == 0]
+            self.assertEqual(interest["action_type"].tolist(), ["click", "view", "search", "favorite"])
+            self.assertEqual(set(history["user_client_id"]), {7})
+            self.assertEqual(history.loc[history["is_cart_add"] == 1, "sku"].tolist(), [101, 102][:i + 1])
+            search = interest.loc[interest["action_type"] == "search"].iloc[0]
+            self.assertTrue(pd.isna(search["sku"]))
+            self.assertEqual(search["search_query"], "сыр")
+            self.assertEqual(search["timestamp"], pd.Timestamp("2026-02-01 07:01"))
+            self.assertEqual(search["session_id"], 1)
+        self.assertEqual(fit.call_args.args[1]["session_id"].tolist(), [40])
+        self.assertEqual(headers["x-history-source"], "events")
+        self.assertEqual(later["x-history-source"], "events")
+
+    def test_interest_without_split_metadata_is_private_to_the_profile(self) -> None:
+        """Без разметки train доступны только личные события выбранного пользователя."""
+        visit = {"visit_index": 1, "timestamp": "2026-02-01T00:00:00", "days_since_prev": 0, "items": []}
+        profile = {"persona_id": "p", "user_client_id": "demo", "title": "Профиль",
+                   "description": "", "visits": [visit]}
+        self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
+        events = pd.DataFrame({
+            "user_client_id": ["demo", "other"], "session_id": ["a", "b"], "action_family": "search",
+            "action_type": "search", "is_cart_add": 0, "sku": pd.Series([None, None], dtype="Int64"),
+            "search_query": ["сыр", "хлеб"], "timestamp": pd.Timestamp("2026-01-31"),
+        })
+        events.to_parquet(self.personas_path.with_name("events_sessionized.parquet"))
+        with patch.object(FeatureStore, "build_online_features", autospec=True,
+                          side_effect=FeatureStore.build_online_features) as online:
+            headers, first = self.post("init", {"persona_id": "p"})
+            self.post("init", {})
+        self.assertEqual(online.call_args_list[0].args[1]["search_query"].tolist(), ["сыр"])
+        self.assertTrue(online.call_args_list[1].args[1].empty)
+        self.assertEqual(headers["x-train-source"], "empty")
+        self.assertEqual(headers["x-history-source"], "events")
+        self.assertTrue(first["model_telemetry"]["is_cold_start"])
+
+    def test_interest_candidate_ends_cold_start_without_a_purchase(self) -> None:
+        """Персональный кандидат от U2 завершает холодный старт даже без прошлых покупок."""
+        original = FeatureStore.build_online_features
+
+        def with_interest(
+            store: FeatureStore, events: pd.DataFrame, now: pd.Timestamp, catalog: pd.DataFrame
+        ) -> pd.DataFrame:
+            """Воспроизводит выдачу U2 с кандидатом из истории поиска."""
+            features = original(store, events, now, catalog)
+            features.loc[features["sku"] == 101, ["source_cold", "source_search"]] = [0, 1]
+            return features
+
+        with patch.object(FeatureStore, "build_online_features", with_interest):
+            _, state = self.post("init", {})
+        self.assertFalse(state["model_telemetry"]["is_cold_start"])
+
+    def test_unserializable_recommendation_does_not_save_purchase(self) -> None:
+        """Сбой сериализации не изменяет текущий визит и не раскрывает данные выдачи."""
+        _, state = self.post("init", {})
+        order = {"playground_session_id": state["playground_session_id"], "days_passed": 1,
+                 "items": [{"sku": 101, "qty": 2}]}
+        cart = {"draft": [{"sku": 101, "pred_prob": float("nan")}], "explore": []}
+        with patch.object(CartExplainer, "format_cart_output", return_value=cart):
+            status, headers, _ = self.request("/api/session/purchase", order)
+        _, later = self.post("purchase", order)
+        self.assertEqual(status, 500)
+        self.assertEqual(later["visit_number"], 2)
+        self.assertTrue(headers["content-type"].startswith("application/json"))
+
+    def test_history_uses_exact_timestamps_when_profile_rounds_days(self) -> None:
+        """В истории три часа равны 0.125 суток, исходный профиль хранит один день."""
+        visits = [
+            {"visit_index": 1, "timestamp": "2026-10-01T10:00:00+03:00", "days_since_prev": 0, "items": []},
+            {"visit_index": 2, "timestamp": "2026-10-01T10:00:00Z", "days_since_prev": 1, "items": []},
+        ]
+        profile = {"persona_id": "p", "user_client_id": 1, "title": "Профиль",
+                   "description": "", "visits": visits}
+        self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
+        _, start = self.post("init", {"persona_id": "p", "visit_index": 2})
+        self.assertEqual(self.get_personas()[1], [profile])
+        self.assertEqual(start["history_summary"][0]["days_passed"], 0.125)
+
+    def test_rejects_missing_or_invalid_profile_step(self) -> None:
+        """Нельзя перескочить на неизвестный шаг или профиль."""
+        self.post("init", {"persona_id": "unknown"}, 404)
+        self.post("init", {"persona_id": "demo-core", "visit_index": 3}, 404)
+        self.post("init", {"visit_index": 2}, 422)
+        self.post("init", {"persona_id": "demo-core", "visit_index": True}, 422)
+        self.post("init", {"persona_id": "demo-core", "visit_index": 0}, 422)
+        self.post("init", {"persona_id": 1}, 422)
+        self.post("init", {"unknown": 1}, 422)
+        self.personas_path.write_bytes(b"bad")
+        self.post("init", {"persona_id": "demo-core"}, 500)
+
+    def test_train_events_only(self) -> None:
+        """Покупки из val и test не должны влиять на популярность при холодном старте."""
+        catalog = pd.DataFrame({"sku": [11, 22, 33], "sku_name": ["Сыр", "Молоко", "Хлеб"],
+                                "category": ["Еда"] * 3})
+        catalog.to_parquet(self.personas_path.with_name("sku_catalog_clean.parquet"))
+        keys = {"session_id": [1, 2, 3], "user_client_id": [10, 20, 30]}
+        times = pd.date_range("2026-01-01", periods=3)
+        metadata = pd.DataFrame({**keys, "session_start_ts": times, "split": ["val", "train", "test"]})
+        metadata.to_parquet(self.personas_path.with_name("sessions_meta.parquet"))
+        events = pd.DataFrame({**keys, "timestamp": times, "action_type": "to_cart", "is_cart_add": 1,
+                               "action_family": "to_cart", "search_query": None, "sku": [11, 22, 33]})
+        events.to_parquet(self.personas_path.with_name("events_sessionized.parquet"))
+        headers, data = self.post("init", {})
+        self.assertEqual(headers["x-catalog-source"], "parquet")
+        self.assertEqual(headers["x-train-source"], "train")
+        self.assertEqual([row["sku"] for row in data["explore"]], [22])
+        self.assertEqual(data["explore"][0]["reason_tag"], "popular")
+
+    def write_daily_train(self) -> None:
+        """Записывает по одной покупке SKU 1, 2 и 3 в 08:00 UTC в первые три дня января."""
+        catalog = pd.DataFrame({"sku": [1, 2, 3], "sku_name": ["Сыр", "Молоко", "Хлеб"],
+                                "category": ["Еда"] * 3})
+        catalog.to_parquet(self.personas_path.with_name("sku_catalog_clean.parquet"))
+        keys = {"session_id": [3, 1, 2], "user_client_id": [1, 5, 1]}
+        times = pd.to_datetime(["2026-01-03T08:00:00", "2026-01-01T08:00:00", "2026-01-02T08:00:00"])
+        metadata = pd.DataFrame({**keys, "session_start_ts": times, "split": "train"})
+        metadata.to_parquet(self.personas_path.with_name("sessions_meta.parquet"))
+        events = pd.DataFrame({**keys, "timestamp": times, "action_type": "to_cart", "is_cart_add": 1,
+                               "action_family": "to_cart", "search_query": None, "sku": [3, 1, 2]})
+        events.to_parquet(self.personas_path.with_name("events_sessionized.parquet"))
+
+    def test_new_customer_freezes_popularity_strictly_before_utc_start(self) -> None:
+        """Виртуальная покупка не открывает события с момента старта и позже."""
+        self.write_daily_train()
+        with patch.object(pd.Timestamp, "now", return_value=pd.Timestamp("2026-01-02T08:00:00Z")):
+            _, start = self.post("init", {})
+        self.assertEqual([row["sku"] for row in start["explore"]], [1])
+        self.assertEqual(start["current_virtual_date"], "2026-01-02T08:00:00")
+        _, later = self.post("purchase", {
+            "playground_session_id": start["playground_session_id"], "days_passed": 7,
+            "items": [{"sku": 1, "qty": 2}],
+        })
+        self.assertEqual([row["sku"] for row in later["draft"] + later["explore"]], [1])
+
+    def test_reuses_popularity_until_the_next_training_event(self) -> None:
+        """Разные моменты старта до одного события используют общую статистику."""
+        self.write_daily_train()
+        times = pd.date_range("2026-01-02T07:00:00Z", periods=3, freq="h")
+        with patch.object(pd.Timestamp, "now", side_effect=times), patch.object(
+            FeatureStore, "fit", autospec=True, side_effect=FeatureStore.fit
+        ) as fit:
+            for expected in ([1], [1], [1, 2]):
+                _, start = self.post("init", {})
+                self.assertEqual([row["sku"] for row in start["explore"]], expected)
+            self.assertEqual(fit.call_count, 2)
+
+    def test_profile_freezes_popularity_before_the_selected_visit(self) -> None:
+        """Даже через общую популярность не видны покупки от выбранного шага и далее."""
+        self.write_daily_train()
+        visits = [
+            {"visit_index": 1, "timestamp": "2026-01-02T10:00:00+02:00", "days_since_prev": 0,
+             "items": [{"sku": 2, "qty": 1}]},
+            {"visit_index": 2, "timestamp": "2026-01-03T08:00:00", "days_since_prev": 1,
+             "items": [{"sku": 3, "qty": 1}]},
+        ]
+        profile = {"persona_id": "p", "user_client_id": 1, "title": "Профиль",
+                   "description": "", "visits": visits}
+        self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
+        _, start = self.post("init", {"persona_id": "p"})
+        self.assertEqual([row["sku"] for row in start["explore"]], [1])
+        _, later = self.post("purchase", {
+            "playground_session_id": start["playground_session_id"], "days_passed": 7,
+            "items": [{"sku": 1, "qty": 2}],
+        })
+        self.assertEqual([row["sku"] for row in later["draft"] + later["explore"]], [1])
+        _, fresh = self.post("init", {})
+        self.assertEqual([row["sku"] for row in fresh["explore"]], [1, 2, 3])
+
+    def test_saved_boosting_model_with_incomplete_features(self) -> None:
+        """Модель этапа 6 работает с U2 без искусственных сигналов в объяснениях."""
+        train, _, _ = generate_synthetic_benchmark(n_train_sessions=5, n_test_sessions=1)
+        ranker = CartRanker(include_exploration=True, resolve_substitutes=True).fit(train)
+        ranker.save(self.personas_path.with_name("cart_ranker.pkl"))
+        headers, data = self.post("init", {"persona_id": "demo-weekly", "visit_index": 2})
+        self.assertEqual(headers["x-model-source"], "cart_ranker.pkl")
+        self.assertEqual(headers["x-features-source"], "partial")
+        self.assertEqual(set(headers["x-feature-defaults"].split(",")), {
+            "feat_u2s_view_count", "feat_u2s_search_hits", "feat_u2s_days_since_view",
+            "feat_u2s_category_cooccurrence",
+        })
+        self.assertEqual(data["model_telemetry"]["model_version"], "ml_boosting")
+        cards = data["draft"] + data["explore"]
+        self.assertTrue(cards)
+        self.assertTrue({card["reason_tag"] for card in cards}.isdisjoint({"search", "view"}))
+
+    def test_invalid_weights_do_not_enable_demo(self) -> None:
+        """Ошибка загрузки модели не переключает сервер на time_decay."""
+        self.personas_path.with_name("cart_ranker.pkl").write_bytes(b"bad")
+        self.post("init", {}, 500)
+
+    def test_same_name_does_not_hide_two_purchases(self) -> None:
+        """Разные SKU с одинаковым названием остаются в рекомендациях и после покупки."""
+        catalog = pd.DataFrame({
+            "sku": [101, 102], "sku_name": ["Молоко"] * 2,
+            "category": ["Молочные продукты"] * 2, "brand": ["Утро", "Ферма"],
+        })
+        catalog.to_parquet(self.personas_path.with_name("sku_catalog_clean.parquet"))
+        _, start = self.post("init", {})
+        self.assertEqual({row["sku"] for row in start["explore"]}, {101, 102})
+        order = {
+            "playground_session_id": start["playground_session_id"], "days_passed": 7,
+            "items": [{"sku": 101, "qty": 2}, {"sku": 102, "qty": 5}],
+        }
+        for _ in range(2):
+            _, state = self.post("purchase", order)
+            self.assertEqual({row["sku"]: row["recommended_qty"] for row in state["draft"]},
+                             {101: 2, 102: 5})
+
+    def test_alternating_brands_with_incomplete_features(self) -> None:
+        """При неполных признаках чередование марок видно из реальных корзин."""
+        catalog = pd.DataFrame({
+            "sku": [101, 102, 103, 104, 105, 106],
+            "sku_name": ["Молоко А", "Молоко Б", "Рис", "Хлеб", "Сок", "Чай"],
+            "category": ["Молоко", "Молоко", "Крупа", "Хлеб", "Сок", "Чай"],
+            "semantic_signature": ["молоко 3.2", "молоко 3.2", "рис", "хлеб", "сок", "чай"],
+        })
+        catalog.to_parquet(self.personas_path.with_name("sku_catalog_clean.parquet"))
+        _, state = self.post("init", {})
+        for sku in (101, 102, 101, 102):
+            _, state = self.post("purchase", {
+                "playground_session_id": state["playground_session_id"], "days_passed": 7,
+                "items": [{"sku": item, "qty": 1} for item in (sku, 103, 104, 105, 106)],
+            })
+        self.assertEqual({item["sku"] for item in state["draft"]}, {102, 103, 104, 105, 106})
+
+    def test_only_views_do_not_prove_popularity(self) -> None:
+        """Наличие событий train без покупок не подтверждает популярность товара."""
+        time = pd.Timestamp("2020-01-01")
+        keys = {"session_id": [1], "user_client_id": [42]}
+        pd.DataFrame({**keys, "session_start_ts": time, "split": "train"}).to_parquet(
+            self.personas_path.with_name("sessions_meta.parquet")
+        )
+        pd.DataFrame({**keys, "timestamp": time, "action_type": "view", "action_family": "view",
+                      "search_query": None, "sku": 101, "is_cart_add": 0}).to_parquet(
+            self.personas_path.with_name("events_sessionized.parquet")
+        )
+        _, state = self.post("init", {})
+        self.assertTrue(state["explore"])
+        self.assertNotIn("popular", {row["reason_tag"] for row in state["explore"]})
+
+    def test_purchase_recalculates_edited_cart_and_hit_rate(self) -> None:
+        """История учитывает исправления, а доля совпадений считается по SKU."""
+        _, initial = self.post("init", {})
+        session_id = initial["playground_session_id"]
+        first_date = datetime.fromisoformat(initial["current_virtual_date"])
+        _, second = self.post("purchase", {
+            "playground_session_id": session_id, "days_passed": 7,
+            "items": [{"sku": 101, "qty": 2}, {"sku": 102, "qty": 3}],
+        })
+        self.assertEqual(second["playground_session_id"], session_id)
+        self.assertEqual(second["visit_number"], 2)
+        self.assertEqual(second["current_virtual_date"], (first_date + timedelta(days=7)).isoformat())
+        self.assertEqual(second["history_summary"], [
+            {"visit_number": 1, "date": first_date.isoformat(), "days_passed": 7, "items_count": 5},
+        ])
+        self.assertEqual([row["sku"] for row in second["draft"]], [101, 102])
+        self.assertEqual([row["recommended_qty"] for row in second["draft"]], [2, 3])
+        self.assertEqual(set(second["draft"][0]), {
+            "sku", "sku_name", "category", "recommended_qty", "pred_prob", "reason_tag", "reason_text",
+        })
+        self.assertFalse(second["model_telemetry"]["is_cold_start"])
+        self.assertEqual(second["model_telemetry"]["last_visit_hit_rate"], 0.0)
+        _, third = self.post("purchase", {
+            "playground_session_id": session_id, "days_passed": 14,
+            "items": [{"sku": 102, "qty": 1}, {"sku": 201, "qty": 3}],
+        })
+        self.assertEqual(third["visit_number"], 3)
+        self.assertEqual(third["current_virtual_date"], (first_date + timedelta(days=21)).isoformat())
+        self.assertEqual(third["history_summary"], second["history_summary"] + [
+            {"visit_number": 2, "date": second["current_virtual_date"], "days_passed": 14, "items_count": 4},
+        ])
+        self.assertEqual(third["model_telemetry"]["last_visit_hit_rate"], 0.5)
+        self.assertEqual([row["sku"] for row in third["draft"]], [102, 201])
+        self.assertEqual([row["recommended_qty"] for row in third["draft"]], [1, 3])
+        self.assertEqual(third["draft"][1]["reason_tag"], "cycle")
+
+    def test_profile_skus_stay_in_their_session(self) -> None:
+        """Покупка по номеру из известной истории не открывает его другой сессии."""
+        visits = [
+            {"visit_index": 1, "timestamp": "2026-01-01T10:00:00Z", "days_since_prev": 0,
+             "items": [{"sku": 707, "qty": 1}]},
+            {"visit_index": 2, "timestamp": "2026-01-02T10:00:00Z", "days_since_prev": 1,
+             "items": [{"sku": 708, "qty": 1}]},
+        ]
+        profile = {"persona_id": "p", "user_client_id": 1, "title": "Профиль",
+                   "description": "", "visits": visits}
+        self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
+        _, one = self.post("init", {"persona_id": "p", "visit_index": 2})
+        _, two = self.post("init", {})
+        order = {"playground_session_id": one["playground_session_id"], "days_passed": 3,
+                 "items": [{"sku": 707, "qty": 4}]}
+        self.post("purchase", {**order, "items": [{"sku": 708, "qty": 1}]}, 422)
+        _, result = self.post("purchase", order)
+        self.assertEqual(result["visit_number"], 3)
+        self.assertEqual(result["model_telemetry"]["last_visit_hit_rate"], 1.0)
+        self.assertEqual(result["current_virtual_date"], "2026-01-05T10:00:00+00:00")
+        order["playground_session_id"] = two["playground_session_id"]
+        self.post("purchase", order, 422)
+        _, other = self.post("purchase", {**order, "items": [{"sku": 101, "qty": 2}]})
+        self.assertEqual(other["visit_number"], 2)
+        self.assertEqual([row["sku"] for row in other["draft"]], [101])
+
+    def test_invalid_purchase_keeps_last_visit(self) -> None:
+        """Некорректные запросы и переполнение даты не расходуют визит."""
+        _, session = self.post("init", {})
+        item = {"sku": 101, "qty": 1}
+        request = {"playground_session_id": session["playground_session_id"], "days_passed": 1, "items": [item]}
+        self.post("purchase", {**request, "playground_session_id": "unknown"}, 404)
+        self.post("purchase", {**request, "playground_session_id": ""}, 422)
+        self.post("purchase", {**request, "playground_session_id": 5}, 422)
+        self.post("purchase", {**request, "unknown": 1}, 422)
+        self.post("purchase", {**request, "items": [{**item, "unknown": 1}]}, 422)
+        for value in (0, -1, 0.5, 1.0, True, "2", None):
+            with self.subTest(value=value):
+                self.post("purchase", {**request, "days_passed": value}, 422)
+                self.post("purchase", {**request, "items": [{**item, "qty": value}]}, 422)
+        for items in ([], [item, item], [{"sku": 999, "qty": 1}], [{"sku": True, "qty": 1}]):
+            with self.subTest(items=items):
+                self.post("purchase", {**request, "items": items}, 422)
+        self.post("purchase", {**request, "days_passed": 100000}, 422)
+        self.post("purchase", {**request, "days_passed": 10**30}, 422)
+        _, result = self.post("purchase", request)
+        self.assertEqual(result["visit_number"], 2)
+        self.assertEqual(result["history_summary"][0]["date"], session["current_virtual_date"])
+
+    def test_failed_calculation_does_not_save_purchase(self) -> None:
+        """После сбоя любого этапа повторный запрос стартует с прежнего состояния."""
+        _, session = self.post("init", {})
+        order = {"playground_session_id": session["playground_session_id"], "days_passed": 1,
+                 "items": [{"sku": 101, "qty": 3}]}
+        stages = [(FeatureStore, "build_online_features"), (CartRanker, "predict_and_size"),
+                  (CartExplainer, "format_cart_output")]
+        for component, method in stages:
+            with self.subTest(method=method), patch.object(component, method, side_effect=ValueError("test")):
+                self.post("purchase", order, 500)
+        _, result = self.post("purchase", {**order, "items": [{"sku": 201, "qty": 1}]})
+        self.assertEqual(result["visit_number"], 2)
+        self.assertEqual(result["history_summary"][0]["items_count"], 1)
+        self.assertEqual([row["sku"] for row in result["draft"]], [201])
+
+    def test_concurrent_purchases_both_advance_session(self) -> None:
+        """Обе параллельные покупки сохраняются в общей истории."""
+        _, session = self.post("init", {})
+        order = {"playground_session_id": session["playground_session_id"], "days_passed": 2,
+                 "items": [{"sku": 101, "qty": 1}]}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda data: self.post("purchase", data)[1], [order, order]))
+        results.sort(key=lambda result: result["visit_number"])
+        self.assertEqual([result["visit_number"] for result in results], [2, 3])
+        self.assertEqual(len(results[-1]["history_summary"]), 2)
+
+    def test_purchase_retry_returns_last_result_without_recalculation(self) -> None:
+        """Перестановка позиций сохраняет покупку, изменение корзины или срока дает конфликт."""
+        _, state = self.post("init", {})
+        items = [{"sku": 101, "qty": 2}, {"sku": 102, "qty": 1}]
+        order = {"playground_session_id": state["playground_session_id"], "days_passed": 7,
+                 "expected_visit_number": state["visit_number"], "items": items}
+        headers, first = self.post("purchase", order)
+        self.post("purchase", {**order, "days_passed": 8}, 409)
+        self.post("purchase", {**order, "items": items[:1]}, 409)
+        self.post("purchase", {**order, "items": [items[0], {"sku": 102, "qty": 2}]}, 409)
+        with patch.object(FeatureStore, "build_online_features", side_effect=ValueError("test")):
+            replay_headers, replay = self.post("purchase", {**order, "items": items[::-1]})
+        self.assertEqual(replay, first)
+        self.assertEqual(replay_headers["x-model-source"], headers["x-model-source"])
+        _, second = self.post("purchase", {**order, "expected_visit_number": first["visit_number"]})
+        self.assertEqual(second["visit_number"], 3)
+        self.assertEqual(len(second["history_summary"]), 2)
+        self.post("purchase", order, 409)
+
+    def test_parallel_retries_record_one_purchase_per_session(self) -> None:
+        """Одновременные повторы не сдвигают дату дважды и не затрагивают другие сессии."""
+        _, first = self.post("init", {})
+        _, other = self.post("init", {})
+        order = {"playground_session_id": first["playground_session_id"], "days_passed": 2,
+                 "expected_visit_number": 1, "items": [{"sku": 101, "qty": 1}]}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a, b = pool.map(lambda data: self.post("purchase", data)[1], [order, order])
+        self.assertEqual(a, b)
+        self.assertEqual(len(a["history_summary"]), 1)
+        self.assertEqual(a["visit_number"], 2)
+        _, independent = self.post("purchase", {**order, "playground_session_id": other["playground_session_id"]})
+        self.assertEqual(independent["playground_session_id"], other["playground_session_id"])
+        self.assertEqual(independent["visit_number"], 2)
+
+    def test_failed_purchase_preserves_previous_retry(self) -> None:
+        """Неуспешный расчет не расходует номер визита и не затирает предыдущий ответ."""
+        _, state = self.post("init", {})
+        order = {"playground_session_id": state["playground_session_id"], "days_passed": 7,
+                 "expected_visit_number": 1, "items": [{"sku": 101, "qty": 1}]}
+        for invalid in (0, -1, True, 1.0, "1"):
+            with self.subTest(value=invalid):
+                self.post("purchase", {**order, "expected_visit_number": invalid}, 422)
+        next_order = {**order, "expected_visit_number": 2}
+        self.post("purchase", next_order, 409)
+        _, first = self.post("purchase", order)
+        with patch.object(CartRanker, "predict_and_size", side_effect=ValueError("test")):
+            self.post("purchase", next_order, 500)
+            self.assertEqual(self.post("purchase", order)[1], first)
+        self.assertEqual(self.post("purchase", next_order)[1]["visit_number"], 3)
+
+    def test_retry_excludes_profile_history_and_unguarded_purchases(self) -> None:
+        """Воспроизводится только последний ответ на покупку с указанным номером визита."""
+        _, state = self.post("init", {"persona_id": "demo-weekly", "visit_index": 2})
+        order = {"playground_session_id": state["playground_session_id"], "days_passed": 7,
+                 "items": [{"sku": 101, "qty": 2}, {"sku": 102, "qty": 1}]}
+        self.post("purchase", {**order, "expected_visit_number": 1}, 409)
+        self.post("purchase", {**order, "expected_visit_number": 2})
+        self.assertEqual(self.post("purchase", order)[1]["visit_number"], 4)
+        for stale in (2, 3):
+            self.post("purchase", {**order, "expected_visit_number": stale}, 409)
 
     def test_serves_personas_from_file(self) -> None:
         """Проверяет приоритет маршрута API и передачу профилей из файла."""
@@ -217,6 +791,16 @@ class DemoApiTests(unittest.TestCase):
                 self.personas_path.write_text(json.dumps(profiles), encoding="utf-8")
                 self.assert_personas_error()
 
+    def test_reports_unserializable_profiles_as_json(self) -> None:
+        """Некорректный Unicode и переполнение числа дают JSON с описанием ошибки."""
+        for fields in (r'"title": "\ud800"', '"title": "test", "extra": 1e999'):
+            with self.subTest(fields=fields):
+                self.personas_path.write_text(
+                    '[{"persona_id":"p","description":"","user_client_id":1,"visits":[],' + fields + '}]',
+                    encoding="utf-8",
+                )
+                self.assert_personas_error()
+
     def test_reports_unreadable_file(self) -> None:
         """Проверяет отказ чтения, когда по пути находится каталог."""
         self.personas_path.mkdir()
@@ -227,6 +811,7 @@ class DemoApiTests(unittest.TestCase):
         status, headers, body = self.get("/api/personas")
         self.assertEqual(status, 500)
         self.assertNotEqual(headers.get("x-personas-source"), "demo")
+        self.assertTrue(headers["content-type"].startswith("application/json"))
         self.assertEqual(set(json.loads(body)), {"detail"})
         self.assertNotIn(str(self.personas_path), body)
         self.assertNotIn(self.personas_path.name, body)
