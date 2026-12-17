@@ -9,7 +9,8 @@ import numpy as np
 import pandas as pd
 
 from src.data_and_personas import (
-    ACTIONS, CatalogSearcher, build_tables, clean_events, inspect_raw_data,
+    ACTIONS, CatalogSearcher, build_tables, category_pair_statistics, clean_events, enrich_catalog,
+    inspect_raw_data, interest_before_first_add,
     load_raw_data, run_data_pipeline, select_personas, sessionize_events, regular_cycles,
 )
 
@@ -40,6 +41,65 @@ def profile_fixture() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 
 
 class DataTests(unittest.TestCase):
+    def test_pair_patterns_are_personal_and_train_only(self) -> None:
+        catalog = enrich_catalog(pd.DataFrame({"sku": [10, 20, 30], "sku_name": ["Сыр", "Сыр", "Чай"],
+                                                "category": ["Сыры", "Сыры", "Напитки"]}))
+        rows = [(1, 1, 10), (1, 1, 10), (1, 1, 30), (1, 1, 99), (2, 1, 20), (3, 1, 10),
+                (4, 1, 10), (4, 1, 20), (5, 2, 10), (5, 2, 20), (6, 2, 20),
+                (7, 3, 10), (8, 3, 10), (9, 3, 20), (10, 3, 20)]
+        targets = pd.DataFrame(rows, columns=["session_id", "user_client_id", "sku"]).assign(target=1)
+        sessions = targets[["session_id", "user_client_id"]].drop_duplicates().copy()
+        sessions["session_start_ts"] = pd.date_range("2024-03-01", periods=len(sessions))
+        sessions["split"] = np.where(sessions.session_id.eq(4), "val", "train")
+        pairs = category_pair_statistics(sessions, targets.sample(frac=1, random_state=4), catalog)
+        self.assertEqual(pairs["relation"].tolist(), ["alternating", "joint", "insufficient"])
+        self.assertEqual(pairs["cooccurrence"].tolist(), [0, .5, 0])
+        self.assertEqual(pairs["either_visits"].tolist(), [3, 2, 4])
+        self.assertTrue(pairs["same_signature"].all())
+
+    def test_interest_excludes_future_and_separates_current_visit(self) -> None:
+        searcher = CatalogSearcher(pd.DataFrame({"sku": [10, 20], "sku_name": ["Мёд гречишный", "Сыр"],
+                                                "category": ["Сладости", "Сыры"]}))
+        raw = raw_events([(1, "2024-03-01 10:00", "search", None), (1, "2024-03-01 10:01", "search", None),
+                          (1, "2024-03-01 10:02", "view", 10), (1, "2024-03-01 10:03", "view", 10),
+                          (1, "2024-03-02 10:00", "favorite", 10), (1, "2024-03-02 10:01", "to_cart", 10),
+                          (1, "2024-03-02 10:01", "click", 10), (1, "2024-03-02 10:02", "to_cart", 20),
+                          (1, "2024-03-03 10:00", "view", 10), (1, "2024-03-03 10:05", "to_cart", 10),
+                          (2, "2024-03-01 10:00", "click", 10), (2, "2024-03-05 10:00", "to_cart", 10)])
+        raw.loc[0, "search_query"] = "МЕД греч"
+        raw.loc[1, "search_query"] = "мед липовый"
+        events = sessionize_events(clean_events(raw))
+        meta = events.groupby(["session_id", "user_client_id"], as_index=False).agg(session_start_ts=("timestamp", "min"))
+        meta["split"] = np.where(meta["session_start_ts"].lt("2024-03-05"), "train", "test")
+        result = interest_before_first_add(events, meta, searcher).set_index("sku")
+        self.assertEqual(result.index.tolist(), [10, 20])
+        self.assertEqual(result.loc[10, "search_count"], 1)
+        self.assertEqual(result.loc[10, "view_count"], 2)
+        self.assertEqual(result.loc[10, "favorite_same_session_count"], 1)
+        self.assertEqual(result.loc[10, "favorite_count"], 0)
+        self.assertEqual(result.loc[10, "click_same_session_count"], 0)
+        self.assertEqual(result.filter(like="_count").loc[20].sum(), 0)
+
+    def test_semantics_ignore_brand_but_keep_composition_grade_and_size(self) -> None:
+        catalog = pd.DataFrame([
+            (1, "Яйцо куриное СО, 10 шт., Ферма", "Ферма", "Яйца"),
+            (2, "Яйца Марка куриные C0 10 штук", "Марка", "Яйца"),
+            (3, "Яйца куриные С1 10 шт", None, "Яйца"),
+            (4, "Молоко 2,5%, 1 л", None, "Молоко"),
+            (5, "Молоко 1000мл 2.5 %", None, "Молоко"),
+            (6, "Молоко 3,2%, 1 л", None, "Молоко"),
+            (7, "Молоко 2,5%, 500 мл", None, "Молоко"),
+            (8, "Фарш из индейки", None, "Фарш"),
+            (9, "Фарш из говядины", None, "Фарш"),
+            (10, "", None, "Фарш"), (11, None, None, "Фарш"),
+        ], columns=["sku", "sku_name", "brand", "category"])
+        enriched = enrich_catalog(catalog).set_index("sku")
+        self.assertEqual(enriched.loc[1, "semantic_signature"], enriched.loc[2, "semantic_signature"])
+        self.assertEqual(enriched.loc[4, "semantic_group"], enriched.loc[5, "semantic_group"])
+        self.assertEqual(enriched["semantic_group"].nunique(), 9)
+        shuffled = enrich_catalog(catalog.iloc[::-1]).set_index("sku").sort_index()
+        pd.testing.assert_frame_equal(enriched, shuffled)
+
     def test_cleaning_preserves_search_unknown_sku_and_repeated_events(self) -> None:
         raw = raw_events([(17, "2024-03-01 10:00", "search", None),
                           (17, "2024-03-01T13:00:00+03:00", "to_cart", 999),
@@ -149,6 +209,9 @@ class DataTests(unittest.TestCase):
                     frame.to_parquet(directory / "part.parquet", index=False)
             run_data_pipeline(str(raw), str(processed), val_start="2024-04-01", test_start="2024-04-20")
             self.assertEqual(len(list(processed.glob("*.parquet"))), 4)
+            products = pd.read_parquet(processed / "sku_catalog_clean.parquet")
+            self.assertTrue(products["semantic_signature"].notna().all())
+            self.assertEqual(str(products["semantic_group"].dtype), "int64")
             events = pd.read_parquet(processed / "events_sessionized.parquet")
             actual = pd.read_parquet(processed / "session_targets.parquet")
             self.assertEqual(str(events.is_cart_add.dtype), "int8")
