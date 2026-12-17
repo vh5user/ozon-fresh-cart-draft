@@ -1,12 +1,27 @@
+"""Локальный сервер профилей, поиска и интерактивных покупок."""
+
 import json
 import re
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+from functools import cache, lru_cache
 from math import isfinite
 from pathlib import Path
+from threading import Lock
+from uuid import uuid4
 
-from fastapi import FastAPI, HTTPException
+import pandas as pd
+import pyarrow.dataset as ds
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, StrictInt, StrictStr
+
+from src.contracts import CONTRACT_SCHEMAS, validate_contract
+from src.data_and_personas import CatalogSearcher
+from src.explainer import CartExplainer
+from src.feature_store import FeatureStore
+from src.modeling_and_eval import CartRanker
 
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +71,126 @@ _DEMO_PROFILES = [
         "visits": [_demo_visit(1, "2026-10-03", 0, (301, 1), (302, 1))],
     },
 ]
+
+_DEMO_CATALOG = [
+    (101, "Молоко 3,2%", "Молочные продукты"),
+    (102, "Хлеб пшеничный", "Выпечка"),
+    (201, "Сыр", "Молочные продукты"),
+    (202, "Бананы", "Фрукты"),
+    (203, "Яблоки", "Фрукты"),
+    (301, "Гречка", "Крупы"),
+    (302, "Чай", "Напитки"),
+]
+
+_EVENT_DTYPES = {"sku": "Int64", "is_cart_add": "int8", "search_query": "string"}
+_RANKING_DEFAULTS = {
+    "feat_u2s_view_count": 0,
+    "feat_u2s_search_hits": 0,
+    "feat_u2s_days_since_view": 30,
+    "feat_u2s_category_cooccurrence": 0.30,
+}
+
+
+class InitRequest(BaseModel, extra="forbid"):
+    """Пустой запрос создает нового покупателя."""
+
+    persona_id: StrictStr | None = None
+    visit_index: StrictInt = 1
+
+
+class PurchaseItem(BaseModel, extra="forbid"):
+    """Позиция после правок покупателя."""
+
+    sku: StrictInt
+    qty: StrictInt
+
+
+class PurchaseRequest(BaseModel, extra="forbid"):
+    """Номер текущего визита позволяет безопасно повторить покупку после потери ответа."""
+
+    playground_session_id: StrictStr
+    items: list[PurchaseItem]
+    days_passed: StrictInt
+    expected_visit_number: StrictInt | None = None
+
+
+@dataclass
+class _Visit:
+    """Покупка и интервал от нее до следующего визита."""
+
+    number: int
+    date: pd.Timestamp
+    items: list[dict[str, int]]
+    days_passed: float
+
+    def summary(self) -> dict:
+        """Считает общее количество единиц товара."""
+        return {
+            "visit_number": self.number,
+            "date": self.date.isoformat(),
+            "days_passed": self.days_passed,
+            "items_count": sum(item["qty"] for item in self.items),
+        }
+
+
+@dataclass
+class _Session:
+    """Изолированная история и текущий визит покупателя."""
+
+    user_id: int | str
+    number: int
+    date: pd.Timestamp
+    train_cutoff: pd.Timestamp
+    history: list[_Visit] = field(default_factory=list)
+    draft_skus: set[int] = field(default_factory=set)
+    interest: pd.DataFrame | None = None
+    last_purchase_response: JSONResponse | None = None
+
+    def replay_purchase(self, number: int, quantities: dict[int, int], days_passed: int) -> JSONResponse:
+        """Возвращает последний успешный ответ только при совпадении визита и покупки."""
+        if self.last_purchase_response is not None:
+            last = self.history[-1]
+            if (
+                number == last.number
+                and days_passed == last.days_passed
+                and quantities == {item["sku"]: item["qty"] for item in last.items}
+            ):
+                return self.last_purchase_response
+        raise HTTPException(409, "Номер визита не совпадает с текущим.")
+
+    def model_inputs(self, catalog: pd.DataFrame, demo: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Объединяет прошлый интерес с одной записью на каждую купленную позицию."""
+        rows = [
+            (self.user_id, pd.Timestamp(visit.date.value), "to_cart", "to_cart", None,
+             item["sku"], visit.number, 1)
+            for visit in self.history for item in visit.items
+        ]
+        events = pd.DataFrame(rows, columns=CONTRACT_SCHEMAS["events_sessionized"]).astype(
+            {**_EVENT_DTYPES, "timestamp": "datetime64[ns]"}
+        )
+        known = events["sku"].isin(catalog["sku"])
+        if demo and not known.all():
+            extra = events.loc[~known, ["sku"]].drop_duplicates().astype({"sku": "int64"})
+            extra["sku_name"] = "Товар " + extra["sku"].astype(str)
+            extra["category"] = "Без категории"
+            catalog = pd.concat([catalog, extra], ignore_index=True)
+        else:
+            events = events.loc[known]
+        if self.interest is not None and not self.interest.empty:
+            # Поиск без SKU тоже нужен U2. Фильтр по каталогу относится только к покупкам.
+            events = self.interest if events.empty else pd.concat([self.interest, events], ignore_index=True)
+            events = events.sort_values("timestamp", kind="stable", ignore_index=True)
+        return events, catalog
+
+
+@dataclass
+class _Recommendations:
+    """Результат расчета до сохранения сессии и отправки ответа."""
+
+    cart: dict
+    headers: dict[str, str]
+    model_version: str
+    is_cold_start: bool
 
 
 def _is_integer(value: object, minimum: int | None = None) -> bool:
@@ -147,24 +282,278 @@ def _valid_profiles(profiles: object) -> bool:
     )
 
 
+def _read_profiles(path: Path) -> tuple[list[dict], dict[str, str]]:
+    """Читает проверенные профили для списка и для старта на выбранном шаге."""
+    try:
+        profiles = json.loads(path.read_text(encoding="utf-8"))
+        if not _valid_profiles(profiles):
+            raise ValueError("Неверный формат профилей")
+        return profiles, {}
+    except FileNotFoundError:
+        return _DEMO_PROFILES, {"X-Personas-Source": "demo"}
+    except (OSError, ValueError, RecursionError):
+        raise HTTPException(500, "Не удалось загрузить профили.") from None
+
+
+def _initial_session(request: InitRequest, personas_path: Path) -> _Session:
+    """Берет дату текущего шага и только завершенные покупки профиля."""
+    if request.visit_index < 1:
+        raise HTTPException(422, "Номер визита должен быть положительным.")
+    if request.persona_id is None:
+        if request.visit_index != 1:
+            raise HTTPException(422, "Для выбора визита укажите профиль.")
+        start = pd.Timestamp.now(tz="UTC").tz_localize(None).floor("s")
+        return _Session(0, 1, start, train_cutoff=start)
+
+    profiles, _ = _read_profiles(personas_path)
+    profile = next((p for p in profiles if p["persona_id"] == request.persona_id), None)
+    if profile is None:
+        raise HTTPException(404, "Профиль не найден.")
+    visits = sorted(
+        (v for v in profile["visits"] if v["visit_index"] <= request.visit_index),
+        key=lambda v: v["visit_index"],
+    )
+    if not visits or visits[-1]["visit_index"] != request.visit_index:
+        raise HTTPException(404, "Визит не найден.")
+    try:
+        dates = [pd.Timestamp(v["timestamp"]).as_unit("ns") for v in visits]
+    except (ValueError, OverflowError) as error:
+        raise HTTPException(500, "Дата визита вне допустимого диапазона.") from error
+    history = []
+    for i, visit in enumerate(visits[:-1]):
+        gap_ns = dates[i + 1].value - dates[i].value
+        if gap_ns <= 0:
+            raise HTTPException(500, "Нарушена хронология визитов.")
+        days = gap_ns / pd.Timedelta(days=1).value
+        history.append(_Visit(visit["visit_index"], dates[i], visit["items"], days))
+    return _Session(
+        profile["user_client_id"], request.visit_index, dates[-1], train_cutoff=dates[-1], history=history
+    )
+
+
+def _train_events(data_dir: Path) -> pd.DataFrame:
+    """Берет только события сессий train. Без разметки не обучается на общей истории."""
+    events_path = data_dir / "events_sessionized.parquet"
+    meta_path = data_dir / "sessions_meta.parquet"
+    if not events_path.exists() or not meta_path.exists():
+        return pd.DataFrame(columns=CONTRACT_SCHEMAS["events_sessionized"])
+    events = pd.read_parquet(events_path)
+    meta = pd.read_parquet(meta_path)
+    validate_contract(meta, "sessions_meta")
+    keys = ["session_id", "user_client_id"]
+    train = meta.loc[meta["split"] == "train", keys]
+    selected = events.merge(train, on=keys, how="inner", validate="many_to_one")
+    selected["timestamp"] = pd.to_datetime(selected["timestamp"], utc=True).dt.tz_localize(None)
+    return selected.sort_values("timestamp", ignore_index=True)
+
+
+def _past_interest(events: pd.DataFrame, session: _Session) -> pd.DataFrame:
+    """Фиксирует события до выбранного визита и связывает их с нумерацией профиля."""
+    past = events.loc[events["timestamp"] < pd.Timestamp(session.train_cutoff.value)].copy()
+    if past.empty:
+        return past
+    visits = session.history
+    starts = pd.DatetimeIndex([pd.Timestamp(visit.date.value) for visit in visits])
+    positions = starts.searchsorted(past["timestamp"], side="right")
+    # У визитов до начала пресета свои номера, не пересекающиеся с виртуальными.
+    before = positions == 0
+    numbers = pd.Series([0, *(visit.number for visit in visits)]).to_numpy()[positions]
+    numbers[before] = -1 - past["session_id"][before].factorize()[0]
+    past["session_id"] = numbers
+    past["user_client_id"] = session.user_id
+    return past
+
+
 def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
     """Создает приложение с указанным фронтендом и файлом профилей."""
     application = FastAPI()
+    data_dir = personas_path.parent
+    sessions: dict[str, _Session] = {}
+    lock = Lock()
+
+    @cache
+    def catalog_index() -> tuple[CatalogSearcher, str]:
+        """Строит индекс один раз на приложение."""
+        path = data_dir / "sku_catalog_clean.parquet"
+        try:
+            if not path.exists():
+                demo = pd.DataFrame(_DEMO_CATALOG, columns=["sku", "sku_name", "category"])
+                return CatalogSearcher(demo), "demo"
+            return CatalogSearcher(pd.read_parquet(path)), "parquet"
+        except (OSError, ValueError, TypeError) as error:
+            raise HTTPException(500, "Не удалось загрузить каталог.") from error
+
+    @application.get("/api/catalog/search")
+    def search_catalog(q: str, limit: int = Query(default=20, ge=0)) -> JSONResponse:
+        """Ищет товары в справочнике U1."""
+        index, source = catalog_index()
+        return JSONResponse(index.search(q, limit), headers={"X-Catalog-Source": source})
 
     @application.get("/api/personas")
     def get_personas() -> JSONResponse:
         """Отдает профили из файла или демонстрационный набор."""
+        profiles, headers = _read_profiles(personas_path)
         try:
-            profiles = json.loads(personas_path.read_text(encoding="utf-8"))
-            if not _valid_profiles(profiles):
-                raise ValueError("Неверный формат профилей")
-            response = JSONResponse(profiles)
-        except FileNotFoundError:
-            response = JSONResponse(_DEMO_PROFILES, headers={"X-Personas-Source": "demo"})
-        except (OSError, ValueError, RecursionError):
-            raise HTTPException(status_code=500, detail="Не удалось загрузить профили.") from None
+            return JSONResponse(profiles, headers=headers)
+        except (ValueError, RecursionError):
+            raise HTTPException(500, "Не удалось загрузить профили.") from None
 
+    @cache
+    def load_artifacts() -> tuple[pd.DataFrame, CartRanker, str]:
+        """Читает данные и веса один раз из доверенной локальной папки."""
+        path = data_dir / "cart_ranker.pkl"
+        try:
+            train = _train_events(data_dir)
+            has_weights = path.exists()
+            ranker = CartRanker.load(path) if has_weights else CartRanker(model_type="time_decay")
+        except Exception as error:
+            raise HTTPException(500, "Не удалось загрузить данные или модель.") from error
+        return train, ranker, path.name if has_weights else "demo"
+
+    @lru_cache(maxsize=8)
+    def profile_interest(user_id: int | str) -> pd.DataFrame | None:
+        """Читает только события интереса владельца профиля, независимо от разметки train."""
+        path = data_dir / "events_sessionized.parquet"
+        if not path.exists():
+            return None
+        try:
+            source = ds.dataset(path, format="parquet")
+            owner = ds.field("user_client_id").cast("string") == str(user_id)
+            actions = ds.field("action_type").isin(["view", "click", "favorite", "search"])
+            table = source.to_table(
+                columns=CONTRACT_SCHEMAS["events_sessionized"],
+                filter=owner & actions & (ds.field("is_cart_add") == 0),
+            )
+            events = table.to_pandas().astype(_EVENT_DTYPES)
+            events["timestamp"] = pd.to_datetime(events["timestamp"], utc=True).dt.tz_localize(None)
+            return events
+        except (OSError, ValueError, TypeError, OverflowError) as error:
+            raise HTTPException(500, "Не удалось загрузить историю профиля.") from error
+
+    @lru_cache(maxsize=8)
+    def feature_store(end: int) -> tuple[FeatureStore, bool]:
+        """Переиспользует статистику для сессий с одинаковым срезом train."""
+        train, _, _ = load_artifacts()
+        index, _ = catalog_index()
+        past = train.iloc[:end]
+        # При отсутствии покупок U2 заполняет выдачу товарами из справочника.
+        purchases = past.loc[past["is_cart_add"] == 1, "sku"]
+        has_popularity = bool(purchases.isin(index.catalog["sku"]).any())
+        return FeatureStore().fit(past, index.catalog), has_popularity
+
+    def recommend(session: _Session) -> _Recommendations:
+        """Строит признаки и выдачу для текущей даты без изменения состояния сессии."""
+        index, source = catalog_index()
+        train, ranker, model_source = load_artifacts()
+        try:
+            cutoff = pd.Timestamp(session.train_cutoff.value)
+            end = train["timestamp"].searchsorted(cutoff, side="left")
+            store, has_popularity = feature_store(int(end))
+            events, catalog = session.model_inputs(index.catalog, demo=source == "demo")
+            # Как у U1, в матрице время без часового пояса, приведенное к UTC.
+            features = store.build_online_features(events, pd.Timestamp(session.date.value), catalog)
+            missing = {key: value for key, value in _RANKING_DEFAULTS.items() if key not in features}
+            defaults = missing if ranker.include_exploration or ranker.resolve_substitutes else {}
+            predictions = ranker.predict_and_size(features.assign(**defaults) if defaults else features)
+            explainer = CartExplainer(
+                history=[visit.items for visit in session.history], has_popularity=has_popularity
+            )
+            cart = explainer.format_cart_output(predictions, features, catalog)
+        except (ValueError, TypeError, RuntimeError, OverflowError) as error:
+            raise HTTPException(500, "Не удалось рассчитать рекомендации.") from error
+        headers = {
+            "X-Catalog-Source": source,
+            "X-Model-Source": model_source,
+            "X-Train-Source": "empty" if end == 0 else "train",
+            "X-Features-Source": "partial" if missing else "full",
+            "X-History-Source": "events" if session.interest is not None else "purchases",
+        }
+        if defaults:
+            headers["X-Feature-Defaults"] = ",".join(defaults)
+        # Сам факт поиска еще не означает, что U2 нашел персональные товары.
+        personal = features["source_habit"].eq(1) | features["source_search"].eq(1)
+        return _Recommendations(cart, headers, ranker.model_type, not personal.any())
+
+    def session_response(session_id: str, session: _Session, hit_rate: float = 0.0) -> JSONResponse:
+        """Сохраняет состояние только после успешной сериализации выдачи."""
+        result = recommend(session)
+        cart = result.cart
+        payload = {
+            "playground_session_id": session_id,
+            "visit_number": session.number,
+            "current_virtual_date": session.date.isoformat(),
+            "history_summary": [visit.summary() for visit in session.history],
+            **cart,
+            "model_telemetry": {
+                "model_version": result.model_version,
+                "draft_size": len(cart["draft"]),
+                "is_cold_start": result.is_cold_start,
+                "last_visit_hit_rate": hit_rate,
+            },
+        }
+        try:
+            response = JSONResponse(payload, headers=result.headers)
+        except (ValueError, TypeError, RecursionError, OverflowError) as error:
+            raise HTTPException(500, "Не удалось сформировать ответ о сессии.") from error
+        session.draft_skus = {int(row["sku"]) for row in cart["draft"]}
+        sessions[session_id] = session
         return response
+
+    @application.post("/api/session/init")
+    def init_session(request: InitRequest) -> JSONResponse:
+        """Открывает независимую сессию покупателя."""
+        session = _initial_session(request, personas_path)
+        if request.persona_id is not None:
+            events = profile_interest(session.user_id)
+            if events is not None:
+                session.interest = _past_interest(events, session)
+        with lock:
+            return session_response(uuid4().hex, session)
+
+    @application.post("/api/session/purchase")
+    def purchase(request: PurchaseRequest) -> JSONResponse:
+        """Фиксирует покупку на прежнюю дату и выдает прогноз для следующего визита."""
+        session_id = request.playground_session_id
+        if not session_id or not request.items:
+            raise HTTPException(422, "Укажите идентификатор сессии и непустую корзину.")
+        if request.days_passed < 1 or any(item.qty < 1 for item in request.items):
+            raise HTTPException(422, "Количество товара и число дней должны быть положительными.")
+        with lock:
+            current = sessions.get(session_id)
+            if current is None:
+                raise HTTPException(404, "Сессия не найдена.")
+            quantities = {item.sku: item.qty for item in request.items}
+            if len(quantities) != len(request.items):
+                raise HTTPException(422, "Один товар указан несколько раз.")
+            expected = request.expected_visit_number
+            if expected is not None:
+                if expected < 1:
+                    raise HTTPException(422, "Номер визита должен быть положительным.")
+                if expected != current.number:
+                    return current.replay_purchase(expected, quantities, request.days_passed)
+            skus = set(quantities)
+            index, source = catalog_index()
+            unknown = skus.difference(index.catalog["sku"])
+            if unknown and source == "demo":
+                unknown.difference_update(item["sku"] for visit in current.history for item in visit.items)
+            if unknown:
+                raise HTTPException(422, "Товар не найден.")
+            try:
+                next_date = current.date + pd.Timedelta(days=request.days_passed)
+            except (ValueError, OverflowError) as error:
+                raise HTTPException(422, "Дата следующего визита вне допустимого диапазона.") from error
+
+            items = [dict(item) for item in request.items]
+            visit = _Visit(current.number, current.date, items, request.days_passed)
+            next_session = replace(
+                current, number=current.number + 1, date=next_date, history=[*current.history, visit],
+                last_purchase_response=None,
+            )
+            hit_rate = len(skus & current.draft_skus) / len(skus)
+            response = session_response(session_id, next_session, hit_rate)
+            if expected is not None:
+                next_session.last_purchase_response = response
+            return response
 
     application.mount("/", StaticFiles(directory=frontend_dir, html=True), name="frontend")
 
