@@ -38,6 +38,7 @@ function validatePersonas(data) {
         !Array.isArray(profile.visits)) {
       throw new Error("Некорректный профиль.");
     }
+    profile.visits.sort((a, b) => a.visit_index - b.visit_index);
     ids.add(profile.persona_id);
     const visitIds = new Set();
     for (const visit of profile.visits) {
@@ -58,17 +59,17 @@ function validatePersonas(data) {
   return data;
 }
 
-function renderVisit(visit) {
+function renderVisit(visit, position) {
   const row = element("li", "visit");
   const heading = element("div", "visit-heading");
   const date = element("time", "", dateLabel(visit.timestamp));
   date.dateTime = visit.timestamp;
   heading.append(element("strong", "", `Визит ${visit.visit_index}`), date);
-  const gap = visit.days_since_prev === 0 ? "Начало истории" : `Дней с прошлого визита: ${dayFormat.format(visit.days_since_prev)}`;
+  const gap = position === 0 ? "Начало истории" : `Дней с прошлого визита: ${dayFormat.format(visit.days_since_prev)}`;
   row.append(heading, element("p", "visit-gap", gap));
   const items = element("ul", "visit-items");
   for (const item of visit.items) {
-    items.append(element("li", "", `SKU ${item.sku} · ${item.qty} шт.`));
+    items.append(element("li", "", `${item.sku_name || `SKU ${item.sku}`} · ${item.qty} шт.`));
   }
   row.append(visit.items.length ? items : element("p", "visit-gap", "Покупки не указаны."));
   return row;
@@ -85,11 +86,22 @@ function renderPersonas(profiles) {
     heading.append(element("span", "profile-meta", `Визитов в истории: ${profile.visits.length}`));
     summary.append(heading);
     card.append(summary, element("p", "profile-description", profile.description));
-    const visits = [...profile.visits].sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp) || a.visit_index - b.visit_index);
+    const visits = profile.visits;
     if (visits.length) {
       const history = element("ol", "visits");
       history.append(...visits.map(renderVisit));
-      card.append(history);
+      const controls = element("div", "visit-picker");
+      const select = element("select", "");
+      select.setAttribute("aria-label", `Визит профиля ${profile.title}`);
+      visits.forEach((visit, position) => {
+        select.add(new Option(`Визит ${visit.visit_index} · ${dateLabel(visit.timestamp)}`, position));
+      });
+      if (playing?.profile.persona_id === profile.persona_id) select.value = String(playing.position);
+      const play = actionButton("Открыть визит", "button button-outline play-visit",
+        `Открыть выбранный визит профиля ${profile.title}`, () => launchProfile(profile, Number(select.value)));
+      play.disabled = busy || !!pendingPurchase;
+      controls.append(select, play);
+      card.append(controls, history);
     } else {
       card.append(element("p", "empty-visits", "История визитов пока пуста."));
     }
@@ -142,7 +154,7 @@ closeButton.addEventListener("click", () => panel.close());
 retryButton.addEventListener("click", loadPersonas);
 panel.addEventListener("keydown", (event) => {
   if (event.key !== "Tab") return;
-  const controls = [...panel.querySelectorAll("button:not(:disabled), summary")]
+  const controls = [...panel.querySelectorAll("button:not(:disabled), select:not(:disabled), summary")]
     .filter(node => node.getClientRects().length > 0);
   const first = controls[0];
   const last = controls[controls.length - 1];
@@ -187,7 +199,7 @@ const sourceNote = document.querySelector("#source-note");
 const reasonLabels = new Map([
   ["favorite", "В избранном"], ["search", "Поиск"], ["click", "Открывали карточку"],
   ["view", "Просмотр"], ["cycle", "Пора пополнить запас"], ["habit", "Привычная покупка"],
-  ["popular", "Популярное"], ["model_score", "Рекомендация"],
+  ["collab", "Покупают вместе"], ["popular", "Популярное"], ["model_score", "Рекомендация"],
 ]);
 const percentFormat = new Intl.NumberFormat("ru-RU", { style: "percent", maximumFractionDigits: 1 });
 let session = null;
@@ -289,7 +301,7 @@ function renderProduct(product, inCart) {
     const label = reasonLabels.get(product.reason_tag) || "Рекомендация";
     info.append(element("span", "reason-badge", label), element("p", "reason-text", product.reason_text));
   }
-  card.append(info);
+  card.append(productIcon(product), info);
   if (!inCart) {
     const add = actionButton("+", "add-button", `Добавить ${product.sku_name}`, () => addProduct(product, 1, true));
     add.disabled = !canEdit();
@@ -319,6 +331,25 @@ function renderProduct(product, inCart) {
 }
 
 function updateCart() {
+  const locked = busy || !!pendingPurchase;
+  for (const button of document.querySelectorAll(".preset-buttons button, .play-visit")) button.disabled = locked;
+  previousVisit.disabled = locked || !playing || playing.position === 0;
+  nextVisit.disabled = locked || !playing || playing.position === playing.profile.visits.length - 1;
+  const quickAdd = document.querySelector("#quick-add");
+  quickAdd.replaceChildren();
+  const suggestions = (session?.explore || []).slice(0, 2);
+  if (suggestions.length) quickAdd.append(element("span", "", "Быстро добавить"));
+  for (const product of suggestions) {
+    const button = actionButton(`+ ${product.sku_name}`, "quick-item", `Быстро добавить ${product.sku_name}`, () => {
+      if (addProduct(product, 1)) {
+        showStatus(scenarioStatus, `В корзине: ${product.sku_name}, ${cart.get(product.sku).qty} шт.`, "success");
+        quickAdd.querySelector(`[data-sku="${product.sku}"]`)?.focus({ preventScroll: true });
+      }
+    });
+    button.disabled = !canEdit();
+    button.dataset.sku = product.sku;
+    quickAdd.append(button);
+  }
   draftCount.textContent = `${cart.size} поз.`;
   const recommendations = session?.explore.filter(item => !cart.has(item.sku)) || [];
   if (!session) {
@@ -429,11 +460,12 @@ async function startSession() {
   showStatus(purchaseStatus, "");
   try {
     const { data, headers } = await requestJson("/api/session/init", { body: {} });
+    resetScenarioView();
     acceptSession(validateSession(data), headers);
     showStatus(sessionStatus, "Сессия открыта.", "success");
   } catch (error) {
     needsNewSession = true;
-    showStatus(sessionStatus, error.status === 404 ? "Для покупки запустите сервер третьего спринта." :
+    showStatus(sessionStatus, error.status === 404 ? "Маршрут запуска сессии недоступен. Проверьте версию сервера." :
       "Не удалось открыть сессию. Проверьте сервер и попробуйте снова.", "error");
   } finally {
     busy = false;
@@ -460,7 +492,7 @@ function renderSearch(products) {
       }
     });
     add.disabled = !canEdit();
-    row.append(info, add);
+    row.append(productIcon(product), info, add);
     return row;
   }));
 }
@@ -520,6 +552,7 @@ async function completePurchase(event) {
       throw new Error("Получен ответ для другого визита.");
     }
     const days = pendingPurchase.days_passed;
+    resetScenarioView();
     acceptSession(next, headers);
     pendingPurchase = null;
     clearSearch();
@@ -556,4 +589,182 @@ catalogForm.addEventListener("submit", event => {
 });
 purchaseForm.addEventListener("submit", completePurchase);
 restartButton.addEventListener("click", startSession);
+
+const iconShapes = [
+  ["cheese", /сыр(?!ой|ая|ое|окопч)|моцарелл|пармезан/, "M3 11 15 5l6 5-18 2v7h18v-9 M7 15h1m6 1h1m2-3h1"],
+  ["coffee", /кофе|чай|какао/, "M4 9h12v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z M16 10h2a3 3 0 0 1 0 6h-2 M7 6l1-2m4 2 1-2"],
+  ["egg", /яйц|яич/, "M19 15c0 4-3 6-7 6s-7-2-7-6S9 3 12 3s7 8 7 12Z"],
+  ["meat", /мяс|фарш|куриц|говя|свинин|индейк|колбас|котлет|птиц/, "M4 12c-1-5 4-9 10-8 7 1 9 6 6 10-2 2-4 2-5 4-4 5-10 2-11-2z M8 10c0-3 5-4 7-2s0 4-3 4-4 0-4-2Z"],
+  ["bread", /хлеб|выпеч|батон|булоч|круассан|пекар/, "M5 11c-4-3 0-7 4-6 2-2 5-2 7 0 5 0 7 4 3 7v7H5z M8 9l2-2m2 3 2-2"],
+  ["vegetable", /овощ|морков|огур|томат|карто|капуст|помидор|кабач/, "M5 20c-1-1 5-13 9-13 3 0 5 3 3 5L5 20Z M15 7l1-4m1 5 4-3 M10 12l2 2"],
+  ["fruit", /фрукт|яблок|банан|груш|ягод|апельсин|мандарин/, "M12 8c-5-4-10 0-8 6 1 4 4 8 8 5 4 3 7-1 8-5 2-6-3-10-8-6Z M12 8c0-4 2-5 5-5-1 3-3 4-5 5Z"],
+  ["milk", /молоч|молок|кефир|йогурт|сметан|творог|сливк/, "M8 3h7v4l3 4v10H6V11l2-4z M8 7h7 M6 13h12m-12 4h12"],
+  ["drink", /напит|сок|вода|газиров|лимонад/, "M5 7h14l-2 14H7z M12 14l3-10h4 M6 11h12"],
+  ["grocery", /бакале|круп|рис|греч|макарон|мука|спагетти|овсян/, "M6 4h12l-1 4 2 11-2 2H7l-2-2L7 8z M7 8h10 M10 15l4-3m-3 6 4-3"],
+];
+const neutralIcon = ["other", null, "m3 8 9-5 9 5-9 5-9-5Zm0 0v9l9 5 9-5V8m-9 5v9"];
+
+function productIcon(product) {
+  const match = text => iconShapes.find(([, pattern]) => pattern.test(text.toLowerCase().replaceAll("ё", "е")));
+  const [name, , shape] = match(product.sku_name) || match(product.category) || neutralIcon;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "product-icon");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.dataset.icon = name;
+  const path = document.createElementNS(svg.namespaceURI, "path");
+  path.setAttribute("d", shape);
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.6");
+  path.setAttribute("stroke-linejoin", "round");
+  path.setAttribute("stroke-linecap", "round");
+  svg.append(path);
+  return svg;
+}
+
+const player = document.querySelector("#player");
+const previousVisit = document.querySelector("#previous-visit");
+const nextVisit = document.querySelector("#next-visit");
+const comparison = document.querySelector("#comparison");
+const scenarioStatus = document.querySelector("#scenario-status");
+let playing = null;
+
+function resetScenarioView() {
+  playing = null;
+  player.hidden = comparison.hidden = true;
+  showStatus(scenarioStatus, "");
+}
+
+async function scenario(action) {
+  if (busy || pendingPurchase) return;
+  busy = true;
+  updateCart();
+  clearSearch();
+  showStatus(scenarioStatus, "Загружаем сценарий…");
+  try {
+    await action();
+    needsNewSession = false;
+    showStatus(purchaseStatus, "");
+    if (panel.open) panel.close();
+  } catch (error) {
+    const message = error.message && !(error instanceof TypeError) ? error.message : "Сервер недоступен.";
+    showStatus(scenarioStatus, `Не удалось запустить сценарий. ${message} Попробуйте ещё раз.`, "error");
+    if (panel.open) showStatus(statusMessage, scenarioStatus.textContent, "error");
+  } finally {
+    busy = false;
+    updateCart();
+  }
+}
+
+async function profileStep(profile, position) {
+  const visit = profile.visits[position];
+  const body = { persona_id: profile.persona_id, visit_index: visit.visit_index };
+  const result = await requestJson("/api/session/init", { body });
+  validateSession(result.data);
+  if (result.data.visit_number !== visit.visit_index) throw new Error("Сервер вернул другой визит.");
+  return result;
+}
+
+function draftDifference(before, after) {
+  const old = new Map(before.map(item => [item.sku, item]));
+  const next = new Map(after.map(item => [item.sku, item]));
+  const added = after.filter(item => !old.has(item.sku));
+  const removed = before.filter(item => !next.has(item.sku));
+  const changed = after.filter(item => old.has(item.sku) && old.get(item.sku).recommended_qty !== item.recommended_qty);
+  const parts = [];
+  if (added.length) parts.push("Появилось: " + added.map(item => item.sku_name).join(", "));
+  if (removed.length) parts.push("Больше нет: " + removed.map(item => item.sku_name).join(", "));
+  if (changed.length) parts.push("Другое количество: " + changed.map(item =>
+    `${item.sku_name} (${old.get(item.sku).recommended_qty} → ${item.recommended_qty})`).join(", "));
+  return parts.length ? parts.join(". ") + "." : "Состав и количество совпали.";
+}
+
+async function regularProfile() {
+  const { data } = await requestJson("/api/personas");
+  const profiles = validatePersonas(data).filter(profile => profile.visits.length >= 2);
+  if (!profiles.length) throw new Error("Нет профиля с двумя визитами.");
+  return profiles.find(profile => /регуляр|недел/i.test(profile.title)) || profiles[0];
+}
+
+async function showProfile(profile, position) {
+  let previous = null;
+  if (position > 0) {
+    const adjacent = playing?.profile.persona_id === profile.persona_id && playing.position === position - 1;
+    previous = adjacent ? session : (await profileStep(profile, position - 1)).data;
+  }
+  const { data, headers } = await profileStep(profile, position);
+  resetScenarioView();
+  acceptSession(data, headers);
+  playing = { profile, position };
+  player.hidden = false;
+  document.querySelector("#player-title").textContent = profile.title;
+  const gap = data.history_summary.at(-1)?.days_passed;
+  document.querySelector("#player-gap").textContent = gap === undefined ? "Первый визит профиля." :
+    `С предыдущей покупки прошло ${dayFormat.format(gap)} дн.`;
+  document.querySelector("#player-delta").textContent = previous ? draftDifference(previous.draft, data.draft) :
+    "У этого визита ещё нет предыдущего черновика для сравнения.";
+  showStatus(sessionStatus, `Визит из истории профиля · шаг ${position + 1} из ${profile.visits.length}`, "success");
+}
+
+function launchProfile(profile, position) {
+  return scenario(() => showProfile(profile, position));
+}
+
+function comparisonCard(label, products, result, days) {
+  const card = element("article", "variant");
+  card.append(element("h3", "", label),
+    element("p", "section-hint", `Покупка: ${products.map(item => item.sku_name).join(", ")} · Интервал: ${days} дн.`),
+    element("p", "section-hint", `Черновик на ${dateLabel(result.current_virtual_date)}`));
+  const rows = element("ul", "");
+  for (const item of result.draft) {
+    const row = element("li", "");
+    row.dataset.sku = item.sku;
+    row.append(productIcon(item), element("span", "", `${item.sku_name} · ${item.recommended_qty} шт.`));
+    rows.append(row);
+  }
+  card.append(rows.childElementCount ? rows : element("p", "empty-state", "Черновик пуст."));
+  return card;
+}
+
+async function compareVisits(byDays) {
+  const profile = await regularProfile();
+  const first = (await profileStep(profile, 0)).data;
+  const second = (await profileStep(profile, 0)).data;
+  const pool = [...first.draft, ...first.explore];
+  const minimum = byDays ? 2 : 3;
+  if (pool.length < minimum) throw new Error("Для сравнения в выдаче недостаточно разных товаров.");
+  const baskets = [pool.slice(0, 2), byDays ? pool.slice(0, 2) : [pool[0], pool[2]]];
+  const days = [byDays ? 1 : 7, 7];
+  const results = [];
+  for (const [i, start] of [first, second].entries()) {
+    const body = {
+      playground_session_id: start.playground_session_id, expected_visit_number: start.visit_number,
+      items: baskets[i].map(({ sku }) => ({ sku, qty: 1 })), days_passed: days[i],
+    };
+    const result = await requestJson("/api/session/purchase", { body });
+    validateSession(result.data);
+    if (result.data.playground_session_id !== start.playground_session_id ||
+        result.data.visit_number !== start.visit_number + 1) throw new Error("Получен другой визит.");
+    results.push(result);
+  }
+  const names = byDays ? ["Через 1 день", "Через 7 дней"] :
+    baskets.map(items => `Добавка: ${items[1].sku_name}`);
+  const grid = element("div", "comparison-grid");
+  results.forEach(({ data }, i) => grid.append(comparisonCard(names[i], baskets[i], data, days[i])));
+  resetScenarioView();
+  comparison.replaceChildren(element("h3", "", byDays ? "Одна покупка, два интервала" : "Один интервал, две покупки"),
+    element("p", "section-hint", `${profile.title} · Общая исходная дата: ${dateLabel(first.current_virtual_date)}`),
+    grid, element("p", "inline-status", draftDifference(results[0].data.draft, results[1].data.draft)));
+  comparison.hidden = false;
+  acceptSession(results[1].data, results[1].headers);
+  showStatus(sessionStatus, `Открыт второй вариант: ${names[1]}.`, "success");
+}
+
+document.querySelector("#preset-new").addEventListener("click", startSession);
+document.querySelector("#preset-regular").addEventListener("click", () => scenario(async () => showProfile(await regularProfile(), 1)));
+document.querySelector("#preset-days").addEventListener("click", () => scenario(() => compareVisits(true)));
+document.querySelector("#preset-items").addEventListener("click", () => scenario(() => compareVisits(false)));
+previousVisit.addEventListener("click", () => launchProfile(playing.profile, playing.position - 1));
+nextVisit.addEventListener("click", () => launchProfile(playing.profile, playing.position + 1));
 startSession();

@@ -14,7 +14,7 @@
     <div class="topbar-inner">
       <a class="brand" href="/" aria-label="Ozon Fresh — главная"><span>OZON</span> fresh<span class="brand-dot">.</span></a>
       <div class="header-actions">
-        <span class="sprint-label">Локальный стенд · Спринт 3</span>
+        <span class="sprint-label">Локальный стенд · Спринт 4</span>
         <button id="open-personas" class="button button-dark" type="button" aria-haspopup="dialog" aria-controls="personas-panel" aria-expanded="false">Профили поведения</button>
       </div>
     </div>
@@ -29,6 +29,19 @@
       <div class="demo-note"><span class="status-dot"></span><div><strong>Симуляция покупки</strong><p>Покупка сохраняется в истории демосессии.</p></div></div>
     </section>
 
+    <section class="panel presets" aria-labelledby="presets-title">
+      <h2 id="presets-title">Быстрые сценарии</h2>
+      <div class="preset-buttons">
+        <button type="button" class="button button-outline" id="preset-new">Новый пользователь</button>
+        <button type="button" class="button button-outline" id="preset-regular">Регулярные покупки</button>
+        <button type="button" class="button button-outline" id="preset-days">Через день и через неделю</button>
+        <button type="button" class="button button-outline" id="preset-items">Одна база, разные добавки</button>
+      </div>
+      <div id="quick-add" class="quick-add" aria-label="Быстро добавить товар"></div>
+      <p class="inline-status" role="status" id="scenario-status"></p>
+      <section id="comparison" aria-label="Сравнение черновиков" hidden></section>
+    </section>
+
     <section class="panel visit-overview" aria-label="Текущий визит">
       <div>
         <h2 id="current-visit">Визит</h2>
@@ -37,6 +50,15 @@
       <div>
         <p id="session-status" class="inline-status" role="status">Открываем сессию…</p>
         <p id="source-note" class="muted-note" hidden></p>
+      </div>
+      <div id="player" hidden>
+        <strong id="player-title"></strong>
+        <p id="player-gap" class="section-hint"></p>
+        <div class="player-buttons">
+          <button type="button" class="button button-outline" id="previous-visit">Предыдущий визит</button>
+          <button type="button" class="button button-outline" id="next-visit">Следующий визит</button>
+        </div>
+        <p id="player-delta" class="section-hint"></p>
       </div>
       <button id="restart-session" class="button button-outline" type="button" hidden>Начать новую сессию</button>
     </section>
@@ -93,7 +115,7 @@
 
   <dialog id="personas-panel" aria-labelledby="personas-title" aria-describedby="personas-description">
     <div class="drawer-header"><div><h2 id="personas-title">Профили поведения</h2></div><button id="close-personas" type="button" class="close-button" aria-label="Закрыть панель профилей" autofocus>×</button></div>
-    <p id="personas-description" class="drawer-description">Раскройте профиль, чтобы посмотреть покупки по визитам.</p>
+    <p id="personas-description" class="drawer-description">Выберите визит. Стенд покажет черновик по покупкам, сделанным до этого шага.</p>
     <div class="drawer-scroll">
       <p id="personas-status" class="panel-status" role="status"></p>
       <button id="retry-personas" type="button" class="button button-outline" hidden>Попробовать снова</button>

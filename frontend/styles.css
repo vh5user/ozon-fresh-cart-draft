@@ -180,3 +180,31 @@ dialog::backdrop { background: #20352c24; }
   .drawer-description { padding: 0 20px 20px; }
   .drawer-scroll { padding: 18px; }
 }
+
+.presets { padding: 20px 26px; margin-bottom: 16px; }
+.preset-buttons, .player-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.preset-buttons .button, .player-buttons .button, .play-visit { min-height: 36px; padding: 8px 13px; }
+.play-visit { margin-top: 9px; }
+#player { flex-basis: 100%; padding-top: 12px; border-top: 1px solid var(--line); }
+#comparison { margin-top: 18px; border-top: 1px solid var(--line); padding-top: 12px; }
+.comparison-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 12px 0; }
+.variant { padding: 14px; background: #f5f8fa; border-radius: 12px; border-left: 3px solid #2B4C7E; }
+.variant + .variant { background: #f4f8f4; border-color: #4A7C59; }
+.variant h3 { margin-top: 0; }
+.variant ul { margin: 12px 0 0; padding: 0; list-style: none; }
+.variant li { display: flex; align-items: center; gap: 9px; margin-top: 6px; font-size: 13px; overflow-wrap: anywhere; }
+.product-icon { width: 40px; height: 40px; padding: 8px; flex: none; border-radius: 10px; background: #edf2f7; color: #2B4C7E; }
+.product-icon[data-icon="fruit"], .product-icon[data-icon="vegetable"] { color: #4A7C59; background: #eef5ed; }
+.product-icon[data-icon="meat"], .product-icon[data-icon="bread"], .product-icon[data-icon="egg"] { color: #a04f38; background: #fbf1ed; }
+.search-result .product-icon, .variant .product-icon { width: 30px; height: 30px; padding: 5px; }
+@media (max-width: 720px) {
+  .presets { padding: 17px; }
+  .comparison-grid { grid-template-columns: 1fr; }
+  .product-row .product-icon { width: 30px; height: 30px; padding: 5px; }
+}
+.quick-add { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; color: var(--muted); font-size: 12px; }
+.quick-add:not(:empty) { margin-top: 12px; }
+.quick-item { padding: 5px 8px; color: var(--green); border: 1px solid var(--line); background: white; border-radius: 6px; font-size: 12px; }
+.visit-picker { padding: 0 17px 18px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.visit-picker select { min-width: 0; max-width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: white; font: inherit; font-size: 13px; color: var(--ink); }
+.visit-picker .play-visit { margin-top: 0; }
