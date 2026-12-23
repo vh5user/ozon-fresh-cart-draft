@@ -452,9 +452,17 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             events, catalog = session.model_inputs(index.catalog, demo=source == "demo")
             # Как у U1, в матрице время без часового пояса, приведенное к UTC.
             features = store.build_online_features(events, pd.Timestamp(session.date.value), catalog)
+            # В train могут остаться связи с товарами вне локального справочника.
+            features = features.loc[features["sku"].isin(catalog["sku"])]
             missing = {key: value for key, value in _RANKING_DEFAULTS.items() if key not in features}
-            defaults = missing if ranker.include_exploration or ranker.resolve_substitutes else {}
-            predictions = ranker.predict_and_size(features.assign(**defaults) if defaults else features)
+            defaults = missing.copy() if ranker.include_exploration or ranker.resolve_substitutes else {}
+            score = "feat_u2s_collab_score"
+            if score in ranker.feature_cols_ and score not in features:
+                defaults[score] = 0
+            if features.empty:
+                predictions = pd.DataFrame(columns=CONTRACT_SCHEMAS["ranked_predictions_df"])
+            else:
+                predictions = ranker.predict_and_size(features.assign(**defaults) if defaults else features)
             explainer = CartExplainer(
                 history=[visit.items for visit in session.history], has_popularity=has_popularity
             )
@@ -465,7 +473,7 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             "X-Catalog-Source": source,
             "X-Model-Source": model_source,
             "X-Train-Source": "empty" if end == 0 else "train",
-            "X-Features-Source": "partial" if missing else "full",
+            "X-Features-Source": "partial" if missing or defaults else "full",
             "X-History-Source": "events" if session.interest is not None else "purchases",
         }
         if defaults:

@@ -447,6 +447,44 @@ class DemoApiTests(unittest.TestCase):
         self.assertTrue(cards)
         self.assertTrue({card["reason_tag"] for card in cards}.isdisjoint({"search", "view"}))
 
+    def test_saved_model_gets_collab_score_only_when_needed(self) -> None:
+        """При отсутствии оценки U2 модель получает ноль, при наличии получает реальное значение."""
+        train, _, _ = generate_synthetic_benchmark(n_train_sessions=5, n_test_sessions=1)
+        column = "feat_u2s_collab_score"
+        train[column] = train.index % 2
+        train["target"] = (train[column] > 0.5).astype("int8")
+        CartRanker(include_exploration=True).fit(train).save(self.personas_path.with_name("cart_ranker.pkl"))
+        features = train.head(2).drop(columns=["target", column]).assign(sku=[101, 102])
+        with patch.object(FeatureStore, "build_online_features", return_value=features):
+            headers, missing = self.post("init", {})
+        self.assertIn(column, headers["x-feature-defaults"].split(","))
+        self.assertEqual(headers["x-features-source"], "partial")
+        self.assertFalse(missing["draft"])
+        features[column] = [1, 0]
+        with patch.object(FeatureStore, "build_online_features", return_value=features):
+            headers, scored = self.post("init", {})
+        self.assertNotIn(column, headers.get("x-feature-defaults", ""))
+        self.assertEqual([card["sku"] for card in scored["draft"]], [101])
+        with patch.object(FeatureStore, "build_online_features", return_value=features.assign(sku=[900, 901])):
+            _, empty = self.post("init", {})
+        self.assertFalse(empty["draft"] + empty["explore"])
+
+    def test_unknown_collab_candidate_does_not_affect_ranking_or_cold_start(self) -> None:
+        """Без карточки товара кандидат из совместных покупок не участвует в выдаче."""
+        features = pd.DataFrame({
+            "session_id": 1, "user_client_id": 0, "sku": [999, 101], "is_new_item": 1,
+            "source_habit": 0, "source_search": 0, "source_collab": [1, 0],
+            "source_cold": [0, 1], "candidate_raw_score": [0.99, 0.1],
+        })
+        for count, expected in ((2, [101]), (1, [])):
+            with self.subTest(count=count), patch.object(
+                FeatureStore, "build_online_features", return_value=features.head(count)
+            ):
+                _, state = self.post("init", {})
+                self.assertTrue(state["model_telemetry"]["is_cold_start"])
+                self.assertEqual(state["draft"], [])
+                self.assertEqual([item["sku"] for item in state["explore"]], expected)
+
     def test_invalid_weights_do_not_enable_demo(self) -> None:
         """Ошибка загрузки модели не переключает сервер на time_decay."""
         self.personas_path.with_name("cart_ranker.pkl").write_bytes(b"bad")
