@@ -120,7 +120,7 @@ class _Visit:
 
     number: int
     date: pd.Timestamp
-    items: list[dict[str, int]]
+    items: list[dict]
     days_passed: float
 
     def summary(self) -> dict:
@@ -158,6 +158,20 @@ class _Session:
                 return self.last_purchase_response
         raise HTTPException(409, "Номер визита не совпадает с текущим.")
 
+    def history_catalog(self, catalog: pd.DataFrame) -> pd.DataFrame:
+        """Дополняет демокаталог карточками только из завершенных покупок этой сессии."""
+        products = {row["sku"]: row for row in catalog.to_dict("records")}
+        for visit in self.history:
+            for item in visit.items:
+                sku = item["sku"]
+                product = products.setdefault(sku, {
+                    "sku": sku, "sku_name": f"Товар {sku}", "category": "Без категории",
+                })
+                for key in ("sku_name", "category"):
+                    if _is_nonblank(item.get(key)):
+                        product[key] = item[key]
+        return pd.DataFrame(list(products.values()))
+
     def model_inputs(self, catalog: pd.DataFrame, demo: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
         """Объединяет прошлый интерес с одной записью на каждую купленную позицию."""
         rows = [
@@ -168,14 +182,10 @@ class _Session:
         events = pd.DataFrame(rows, columns=CONTRACT_SCHEMAS["events_sessionized"]).astype(
             {**_EVENT_DTYPES, "timestamp": "datetime64[ns]"}
         )
-        known = events["sku"].isin(catalog["sku"])
-        if demo and not known.all():
-            extra = events.loc[~known, ["sku"]].drop_duplicates().astype({"sku": "int64"})
-            extra["sku_name"] = "Товар " + extra["sku"].astype(str)
-            extra["category"] = "Без категории"
-            catalog = pd.concat([catalog, extra], ignore_index=True)
+        if demo:
+            catalog = self.history_catalog(catalog)
         else:
-            events = events.loc[known]
+            events = events.loc[events["sku"].isin(catalog["sku"])]
         if self.interest is not None and not self.interest.empty:
             # Поиск без SKU тоже нужен U2. Фильтр по каталогу относится только к покупкам.
             events = self.interest if events.empty else pd.concat([self.interest, events], ignore_index=True)

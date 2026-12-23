@@ -201,6 +201,47 @@ class DemoApiTests(unittest.TestCase):
         _, fresh = self.post("init", {})
         self.assertNotIn(800, [row["sku"] for row in fresh["explore"]])
 
+    def write_profile(self, **fields: object) -> dict:
+        """Создает профиль с одним совпадением SKU с демокаталогом и двумя будущими товарами."""
+        visits = [
+            {"visit_index": 1, "timestamp": "2026-02-01T10:00:00", "days_since_prev": 0, "items": [
+                {"sku": 801, "qty": 2, "sku_name": "Ананас", "category": "Фрукты"},
+                {"sku": 101, "qty": 1, "sku_name": "Тыква", "category": "Овощи"},
+            ]},
+            {"visit_index": 2, "timestamp": "2026-02-02T10:00:00", "days_since_prev": 1, "items": [
+                {"sku": 802, "qty": 1, "sku_name": "Батон", "category": "Хлеб"},
+            ]},
+            {"visit_index": 3, "timestamp": "2026-02-03T10:00:00", "days_since_prev": 1, "items": [
+                {"sku": 803, "qty": 1, "sku_name": "Кефир", "category": "Молочное"},
+            ]},
+        ]
+        profile = {"persona_id": "p", "user_client_id": 1, "title": "Профиль",
+                   "description": "", "visits": visits, **fields}
+        self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
+        return profile
+
+    def test_profile_metadata_stays_in_known_history(self) -> None:
+        """Карточки сохраняют данные профиля после повторной покупки и не меняют общий каталог."""
+        self.write_profile()
+        _, start = self.post("init", {"persona_id": "p", "visit_index": 2})
+        _, later = self.post("purchase", {"playground_session_id": start["playground_session_id"],
+                                         "days_passed": 7, "items": [{"sku": 801, "qty": 1}]})
+        for state in (start, later):
+            cards = {row["sku"]: (row["sku_name"], row["category"]) for row in state["draft"] + state["explore"]}
+            self.assertEqual(cards[801], ("Ананас", "Фрукты"))
+            self.assertEqual(cards[101], ("Тыква", "Овощи"))
+            self.assertTrue({802, 803}.isdisjoint(cards))
+        self.assertEqual(json.loads(self.get("/api/catalog/search?q=101")[2])[0]["sku_name"], "Молоко 3,2%")
+
+    def test_catalog_metadata_takes_priority_over_profile(self) -> None:
+        """При наличии справочника карточка берется из parquet."""
+        self.write_profile()
+        catalog = pd.DataFrame({"sku": [801], "sku_name": ["Ананас 1 кг"], "category": ["Тропические"]})
+        catalog.to_parquet(self.personas_path.with_name("sku_catalog_clean.parquet"))
+        _, state = self.post("init", {"persona_id": "p", "visit_index": 2})
+        self.assertEqual([(row["sku_name"], row["category"]) for row in state["draft"]],
+                         [("Ананас 1 кг", "Тропические")])
+
     def test_profile_keeps_past_interest_and_only_confirmed_purchases(self) -> None:
         """Сдвиг времени не открывает чужие события и продолжение реального профиля."""
         visits = [
