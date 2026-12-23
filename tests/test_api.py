@@ -233,6 +233,25 @@ class DemoApiTests(unittest.TestCase):
             self.assertTrue({802, 803}.isdisjoint(cards))
         self.assertEqual(json.loads(self.get("/api/catalog/search?q=101")[2])[0]["sku_name"], "Молоко 3,2%")
 
+    def test_feature_store_fits_the_session_catalog(self) -> None:
+        """При одном срезе train разные карточки одного SKU требуют отдельного расчета."""
+        first = self.write_profile()
+        second = self.write_profile(persona_id="q", user_client_id=2)
+        second["visits"][0]["items"][1] = {"sku": 101, "qty": 1}
+        self.personas_path.write_text(json.dumps([first, second]), encoding="utf-8")
+        with patch.object(FeatureStore, "fit", autospec=True, side_effect=FeatureStore.fit) as fit:
+            for profile in ("p", "q", "p"):
+                self.post("init", {"persona_id": profile, "visit_index": 3})
+
+        products = [("Тыква", "Овощи"), ("Молоко 3,2%", "Молочные продукты")]
+        for call, product in zip(fit.call_args_list, products):
+            catalog = call.args[2].set_index("sku")
+            self.assertEqual(tuple(catalog.loc[101, ["sku_name", "category"]]), product)
+            self.assertEqual(catalog.loc[801, "category"], "Фрукты")
+            self.assertEqual(catalog.loc[802, "category"], "Хлеб")
+            self.assertNotIn(803, catalog.index)
+        self.assertEqual(fit.call_count, 2)
+
     def test_partial_profile_metadata_does_not_mix_with_demo_products(self) -> None:
         """При совпадении SKU разные товары не обмениваются названием и категорией."""
         visits = self.write_profile()["visits"]

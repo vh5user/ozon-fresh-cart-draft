@@ -73,6 +73,7 @@ _DEMO_PROFILES = [
     },
 ]
 
+_CatalogRows = tuple[tuple[int, str, str], ...]
 _DEMO_CATALOG = [
     (101, "Молоко 3,2%", "Молочные продукты"),
     (102, "Хлеб пшеничный", "Выпечка"),
@@ -178,7 +179,7 @@ class _Session:
                 return self.last_purchase_response
         raise HTTPException(409, "Номер визита не совпадает с текущим.")
 
-    def history_catalog(self, catalog: pd.DataFrame) -> pd.DataFrame:
+    def history_catalog(self, catalog: pd.DataFrame) -> _CatalogRows:
         """Дополняет демокаталог карточками только из завершенных покупок этой сессии."""
         products = {row["sku"]: row for row in catalog.to_dict("records")}
         metadata: dict[int, dict[str, str]] = {}
@@ -192,9 +193,9 @@ class _Session:
             # При совпадении номера разные товары не должны делить карточку.
             if sku not in products or any(products[sku][key] != value for key, value in fields.items()):
                 products[sku] = {"sku": sku, "sku_name": f"Товар {sku}", "category": "Без категории", **fields}
-        return pd.DataFrame(list(products.values()))
+        return tuple((sku, row["sku_name"], row["category"]) for sku, row in sorted(products.items()))
 
-    def model_inputs(self, catalog: pd.DataFrame, demo: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
+    def model_events(self, catalog: pd.DataFrame) -> pd.DataFrame:
         """Объединяет прошлый интерес с одной записью на каждую купленную позицию."""
         rows = [
             (self.user_id, pd.Timestamp(visit.date.value), "to_cart", "to_cart", None,
@@ -204,15 +205,12 @@ class _Session:
         events = pd.DataFrame(rows, columns=CONTRACT_SCHEMAS["events_sessionized"]).astype(
             {**_EVENT_DTYPES, "timestamp": "datetime64[ns]"}
         )
-        if demo:
-            catalog = self.history_catalog(catalog)
-        else:
-            events = events.loc[events["sku"].isin(catalog["sku"])]
+        events = events.loc[events["sku"].isin(catalog["sku"])]
         if self.interest is not None and not self.interest.empty:
             # Поиск без SKU тоже нужен U2. Фильтр по каталогу относится только к покупкам.
             events = self.interest if events.empty else pd.concat([self.interest, events], ignore_index=True)
             events = events.sort_values("timestamp", kind="stable", ignore_index=True)
-        return events, catalog
+        return events
 
 
 @dataclass
@@ -569,15 +567,16 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             raise HTTPException(500, "Не удалось загрузить историю профиля.") from error
 
     @lru_cache(maxsize=8)
-    def feature_store(end: int) -> tuple[FeatureStore, bool]:
-        """Переиспользует статистику для сессий с одинаковым срезом train."""
+    def feature_store(end: int, demo_rows: _CatalogRows | None) -> tuple[FeatureStore, bool, pd.DataFrame]:
+        """Переиспользует статистику при совпадении среза train и карточек товаров."""
         train, _, _ = load_artifacts()
         index, _ = catalog_index()
+        catalog = index.catalog if demo_rows is None else pd.DataFrame(demo_rows, columns=index.catalog.columns)
         past = train.iloc[:end]
         # При отсутствии покупок U2 заполняет выдачу товарами из справочника.
         purchases = past.loc[past["is_cart_add"] == 1, "sku"]
-        has_popularity = bool(purchases.isin(index.catalog["sku"]).any())
-        return FeatureStore().fit(past, index.catalog), has_popularity
+        has_popularity = bool(purchases.isin(catalog["sku"]).any())
+        return FeatureStore().fit(past, catalog), has_popularity, catalog
 
     def recommend(session: _Session) -> _Recommendations:
         """Строит признаки и выдачу для текущей даты без изменения состояния сессии."""
@@ -586,8 +585,9 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         try:
             cutoff = pd.Timestamp(session.train_cutoff.value)
             end = train["timestamp"].searchsorted(cutoff, side="left")
-            store, has_popularity = feature_store(int(end))
-            events, catalog = session.model_inputs(index.catalog, demo=source == "demo")
+            demo_rows = session.history_catalog(index.catalog) if source == "demo" else None
+            store, has_popularity, catalog = feature_store(int(end), demo_rows)
+            events = session.model_events(catalog)
             # Как у U1, в матрице время без часового пояса, приведенное к UTC.
             features = store.build_online_features(events, pd.Timestamp(session.date.value), catalog)
             # В train могут остаться связи с товарами вне локального справочника.
