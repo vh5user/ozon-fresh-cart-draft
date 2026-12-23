@@ -181,15 +181,17 @@ class _Session:
     def history_catalog(self, catalog: pd.DataFrame) -> pd.DataFrame:
         """Дополняет демокаталог карточками только из завершенных покупок этой сессии."""
         products = {row["sku"]: row for row in catalog.to_dict("records")}
+        metadata: dict[int, dict[str, str]] = {}
         for visit in self.history:
             for item in visit.items:
-                sku = item["sku"]
-                product = products.setdefault(sku, {
-                    "sku": sku, "sku_name": f"Товар {sku}", "category": "Без категории",
-                })
+                product = metadata.setdefault(item["sku"], {})
                 for key in ("sku_name", "category"):
                     if _is_nonblank(item.get(key)):
                         product[key] = item[key]
+        for sku, fields in metadata.items():
+            # При совпадении номера разные товары не должны делить карточку.
+            if sku not in products or any(products[sku][key] != value for key, value in fields.items()):
+                products[sku] = {"sku": sku, "sku_name": f"Товар {sku}", "category": "Без категории", **fields}
         return pd.DataFrame(list(products.values()))
 
     def model_inputs(self, catalog: pd.DataFrame, demo: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -391,6 +393,9 @@ def _configured_presets(profiles: list[dict]) -> dict[str, dict]:
                 raise ValueError("Неверные поля пресета с добавкой.")
             start = _initial_session(InitRequest(**preset["init"]), profiles)
             order = _Order(**preset["purchase"])
+            # Pydantic 1 также принимает список пар вместо JSON-объекта.
+            if not all(isinstance(item, dict) for item in preset["purchase"]["items"]):
+                raise ValueError("Позиции пресета должны быть объектами.")
             known = {item["sku"] for visit in start.history for item in visit.items}
             if (len(order.items) != 2 or order.days_passed < 1 or any(item.qty < 1 for item in order.items)
                     or order.items[0].sku not in known or order.items[1].sku in known

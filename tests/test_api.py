@@ -233,6 +233,16 @@ class DemoApiTests(unittest.TestCase):
             self.assertTrue({802, 803}.isdisjoint(cards))
         self.assertEqual(json.loads(self.get("/api/catalog/search?q=101")[2])[0]["sku_name"], "Молоко 3,2%")
 
+    def test_partial_profile_metadata_does_not_mix_with_demo_products(self) -> None:
+        """При совпадении SKU разные товары не обмениваются названием и категорией."""
+        visits = self.write_profile()["visits"]
+        visits[0]["items"] = [{"sku": 101, "qty": 1, "category": "Овощи"},
+                              {"sku": 102, "qty": 1, "sku_name": "Чай"}]
+        self.write_profile(visits=visits)
+        _, state = self.post("init", {"persona_id": "p", "visit_index": 2})
+        cards = {row["sku"]: (row["sku_name"], row["category"]) for row in state["draft"]}
+        self.assertEqual(cards, {101: ("Товар 101", "Овощи"), 102: ("Чай", "Без категории")})
+
     def test_catalog_metadata_takes_priority_over_profile(self) -> None:
         """При наличии справочника карточка берется из parquet."""
         self.write_profile()
@@ -289,21 +299,25 @@ class DemoApiTests(unittest.TestCase):
                 self.assertNotEqual(direct.pop("playground_session_id"), manual.pop("playground_session_id"))
                 self.assertEqual(direct, manual)
 
+    def profile_additions(self, tea_sku: int = 901) -> list[dict]:
+        """Возвращает пару пресетов U1 с названием добавки в заголовке."""
+        init = {"persona_id": "p", "visit_index": 2}
+        return [
+            {"preset_id": f"addition_{i}", "title": f"База + {name}", "init": init, "purchase": {
+                "items": [{"sku": 801, "qty": 1}, {"sku": sku, "qty": 1}], "days_passed": 7,
+            }} for i, (sku, name) in enumerate(((tea_sku, "Чай"), (902, "Кофе")), 1)
+        ]
+
     def test_profile_presets_keep_unknown_additions_private(self) -> None:
         """Покупка U1 открывает добавку только ее сессии, без доступа к будущим визитам."""
-        init = {"persona_id": "p", "visit_index": 2}
-        additions = [
-            {"preset_id": f"addition_{i}", "title": f"База + {name}", "init": init, "purchase": {
-                "items": [{"sku": 801, "qty": 1}, {"sku": 900 + i, "qty": 1}], "days_passed": 7,
-            }} for i, name in enumerate(("Чай", "Кофе"), 1)
-        ]
+        additions = self.profile_additions()
         profile = self.write_profile(demo_presets=[
             {"preset_id": "cold", "title": "Новый пользователь", "init": {}}, *additions,
         ])
         presets = self.get_presets()
         self.assertEqual([presets["addition_1"], presets["addition_2"]], additions)
         self.assertEqual(self.get_personas()[1], [profile])
-        _, normal = self.post("init", init)
+        _, normal = self.post("init", additions[0]["init"])
         _, first = self.post("init", {"preset_id": "addition_1"})
         _, other = self.post("init", {"preset_id": "addition_1"})
         self.assertNotEqual(first["playground_session_id"], other["playground_session_id"])
@@ -323,6 +337,20 @@ class DemoApiTests(unittest.TestCase):
         _, after = self.post("purchase", order)
         self.assertEqual(after["visit_number"], 4)
         self.assertEqual(self.post("purchase", order)[1], after)
+
+    def test_preset_addition_does_not_inherit_unrelated_demo_category(self) -> None:
+        """Под номером 102 в пресете U1 чай, в обычной и автоматической покупке хлеб."""
+        self.write_profile(demo_presets=self.profile_additions(tea_sku=102))
+        _, tea = self.post("init", {"preset_id": "addition_1"})
+        self.write_profile()
+        _, automatic = self.post("init", {"preset_id": "addition_1"})
+        _, start = self.post("init", {})
+        _, manual = self.post("purchase", {"playground_session_id": start["playground_session_id"],
+                                          "items": [{"sku": 102, "qty": 1}], "days_passed": 1})
+        for state, expected in ((tea, ("Чай", "Без категории")), (automatic, ("Хлеб пшеничный", "Выпечка")),
+                                (manual, ("Хлеб пшеничный", "Выпечка"))):
+            cards = {row["sku"]: (row["sku_name"], row["category"]) for row in state["draft"]}
+            self.assertEqual(cards[102], expected)
 
     def test_presets_skip_short_profiles(self) -> None:
         """При одном визите нет завершенной истории."""
@@ -366,7 +394,9 @@ class DemoApiTests(unittest.TestCase):
     def test_invalid_preset_configuration_leaves_manual_init_available(self) -> None:
         """Ошибки настройки получают отдельный JSON-ответ без публикации поврежденного сценария."""
         cold = {"preset_id": "cold", "title": "Старт", "init": {}}
-        for broken in (None, {}, [None], [cold, cold], [{**cold, "title": " "}],
+        invalid_items = self.profile_additions()
+        invalid_items[0]["purchase"]["items"][0] = [["sku", 801], ["qty", 1]]
+        for broken in (None, {}, [None], [cold, cold], invalid_items, [{**cold, "title": " "}],
                        [{**cold, "preset_id": "addition_1"}], [{**cold, "purchase": {}}]):
             with self.subTest(config=broken):
                 self.write_profile(demo_presets=broken)
