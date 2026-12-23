@@ -19,7 +19,7 @@ from pydantic import BaseModel, StrictInt, StrictStr
 
 from src.contracts import CONTRACT_SCHEMAS, validate_contract
 from src.data_and_personas import CatalogSearcher
-from src.explainer import CartExplainer
+from src.explainer import CartExplainer, collaborative_candidates
 from src.feature_store import FeatureStore
 from src.modeling_and_eval import CartRanker
 
@@ -471,7 +471,11 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         if defaults:
             headers["X-Feature-Defaults"] = ",".join(defaults)
         # Сам факт поиска еще не означает, что U2 нашел персональные товары.
-        personal = features["source_habit"].eq(1) | features["source_search"].eq(1)
+        personal = (
+            features["source_habit"].eq(1)
+            | features["source_search"].eq(1)
+            | collaborative_candidates(features)
+        )
         return _Recommendations(cart, headers, ranker.model_type, not personal.any())
 
     def session_response(session_id: str, session: _Session, hit_rate: float = 0.0) -> JSONResponse:

@@ -300,6 +300,20 @@ class DemoApiTests(unittest.TestCase):
             _, state = self.post("init", {})
         self.assertFalse(state["model_telemetry"]["is_cold_start"])
 
+    def test_collab_ends_cold_start_only_for_personal_candidates(self) -> None:
+        """При двойном флаге старого U2 товар остается неперсональным."""
+        features = pd.DataFrame([{
+            "session_id": 1, "user_client_id": 0, "sku": 101, "is_new_item": 1,
+            "source_habit": 0, "source_search": 0, "source_collab": 1, "candidate_raw_score": 0.1,
+        }])
+        for cold, expected in ((1, "model_score"), (0, "collab")):
+            with self.subTest(cold=cold), patch.object(
+                FeatureStore, "build_online_features", return_value=features.assign(source_cold=cold)
+            ):
+                _, state = self.post("init", {})
+                self.assertEqual(state["model_telemetry"]["is_cold_start"], bool(cold))
+                self.assertEqual(state["explore"][0]["reason_tag"], expected)
+
     def test_unserializable_recommendation_does_not_save_purchase(self) -> None:
         """Сбой сериализации не изменяет текущий визит и не раскрывает данные выдачи."""
         _, state = self.post("init", {})
