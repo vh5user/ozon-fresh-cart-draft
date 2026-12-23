@@ -539,7 +539,7 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             if unknown:
                 raise HTTPException(422, "Товар не найден.")
             try:
-                next_date = current.date + pd.Timedelta(days=request.days_passed)
+                next_date = (current.date + pd.Timedelta(days=request.days_passed)).as_unit("ns")
             except (ValueError, OverflowError) as error:
                 raise HTTPException(422, "Дата следующего визита вне допустимого диапазона.") from error
 

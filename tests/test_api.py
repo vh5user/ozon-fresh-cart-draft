@@ -573,6 +573,25 @@ class DemoApiTests(unittest.TestCase):
         self.assertEqual(result["visit_number"], 2)
         self.assertEqual(result["history_summary"][0]["date"], session["current_virtual_date"])
 
+    def test_purchase_date_limit_preserves_retry_and_accepts_last_valid_day(self) -> None:
+        """За пределами datetime64[ns] сохраняются визит и ответ на прошлую покупку."""
+        _, start = self.post("init", {})
+        order = {"playground_session_id": start["playground_session_id"], "days_passed": 1,
+                 "expected_visit_number": 1, "items": [{"sku": 101, "qty": 1}]}
+        _, first = self.post("purchase", order)
+        current = pd.Timestamp(first["current_virtual_date"])
+        days = (pd.Timestamp.max - current).days
+        next_order = {**order, "expected_visit_number": 2}
+        with patch.object(FeatureStore, "build_online_features") as build:
+            self.post("purchase", {**next_order, "days_passed": days + 1}, 422)
+            self.assertEqual(self.post("purchase", order)[1], first)
+            build.assert_not_called()
+
+        _, last = self.post("purchase", {**next_order, "days_passed": days})
+        self.assertEqual(last["current_virtual_date"], (current + timedelta(days=days)).isoformat())
+        self.assertEqual(last["visit_number"], 3)
+        self.assertEqual(len(last["history_summary"]), 2)
+
     def test_failed_calculation_does_not_save_purchase(self) -> None:
         """После сбоя любого этапа повторный запрос стартует с прежнего состояния."""
         _, session = self.post("init", {})
