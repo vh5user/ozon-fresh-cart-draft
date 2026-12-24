@@ -331,7 +331,8 @@ class FeatureStore:
             habit_cands = pd.DataFrame()
 
         # 2. Генератор популярности / холодного старта (добивает пул кандидатов до top_k)
-        top_pop = self.sku_popularity_.head(top_k).copy()
+        current_skus = set(sku_catalog_df["sku"].dropna().astype("int64"))
+        top_pop = self.sku_popularity_.loc[self.sku_popularity_["sku"].isin(current_skus)].head(top_k).copy()
         cold_cands = sessions[_SESSION_KEY].merge(top_pop, how="cross")
         cold_cands = cold_cands.merge(
             user_stats[[*_SESSION_KEY, "feat_user_avg_cart_size"]],
@@ -379,7 +380,7 @@ class FeatureStore:
         signals["is_search"] = signals["action_type"].eq("search").astype("int8")
         signals["_signal_id"] = np.arange(len(signals), dtype="int64")
         direct_signals = signals.loc[signals["sku"].notna()].copy()
-        direct_signals = direct_signals.loc[direct_signals["sku"].isin(set(sku_catalog_df["sku"].dropna().astype("int64")))].copy()
+        direct_signals = direct_signals.loc[direct_signals["sku"].isin(current_skus)].copy()
         search_only = signals.loc[signals["sku"].isna() & signals["query"].ne("") & signals["is_search"].eq(1)].drop(columns="sku")
         exact = search_only[["_signal_id", "query"]].merge(self.query_index_, on="query", how="inner")[["_signal_id", "sku"]]
         words = search_only[["_signal_id", "query"]].copy()
@@ -390,6 +391,7 @@ class FeatureStore:
         found = found.groupby(["_signal_id", "sku"], as_index=False)["token"].nunique()
         found = found.loc[found["token"].eq(found["_signal_id"].map(needed)), ["_signal_id", "sku"]]
         query_matches = pd.concat([exact, found], ignore_index=True).drop_duplicates(["_signal_id", "sku"])
+        query_matches = query_matches.loc[query_matches["sku"].isin(current_skus)]
         query_matches = query_matches.sort_values(["_signal_id", "sku"]).groupby("_signal_id", sort=False).head(20)
         query_signals = search_only.merge(query_matches, on="_signal_id", how="inner")
         interest = pd.concat([direct_signals, query_signals], ignore_index=True)
@@ -411,6 +413,7 @@ class FeatureStore:
         # Находим товары, которые часто встречались с прошлыми покупками.
         bought = hist[[*_SESSION_KEY, "sku"]].drop_duplicates().rename(columns={"sku":"bought_sku"})
         collab = bought.merge(self.item_neighbors_, on="bought_sku", how="inner")
+        collab = collab.loc[collab["sku"].isin(current_skus)]
         if not collab.empty:
             collab = collab.groupby([*_SESSION_KEY, "sku"], as_index=False)["collab_score"].max()
             collab = collab.sort_values([*_SESSION_KEY, "collab_score", "sku"], ascending=[True, True, False, True]).groupby(_SESSION_KEY, sort=False).head(25)

@@ -5,6 +5,19 @@ from src.feature_store import FeatureStore
 from src.modeling_and_eval import CartRanker
 
 class IntervalTests(unittest.TestCase):
+    def test_candidates_are_limited_to_current_catalog(self):
+        catalog = pd.DataFrame({'sku':[1,2], 'sku_name':['молоко','хлеб'], 'category':['food','food']})
+        train = pd.DataFrame([('u','s',1,'2026-01-01','add',None,1)], columns=['user_client_id','session_id','sku','timestamp','action_type','search_query','is_cart_add']).assign(action_family='cart')
+        store = FeatureStore().fit(train,catalog)
+        available = catalog.loc[catalog['sku'].eq(2)]
+        result = store.build_online_features(pd.DataFrame(),pd.Timestamp('2026-02-01'),available)
+        self.assertTrue(set(result['sku']).issubset({2}))
+        additions = pd.DataFrame([('x','a',1,'2026-01-01','add',None,1),('x','a',2,'2026-01-01','add',None,1),('y','b',1,'2026-01-02','add',None,1),('y','b',2,'2026-01-02','add',None,1)], columns=['user_client_id','session_id','sku','timestamp','action_type','search_query','is_cart_add']).assign(action_family='cart')
+        store.fit(additions,catalog)
+        history = pd.DataFrame([('u','c',1,'2026-01-03','add',None,1),('u','d',pd.NA,'2026-01-04','search','хлеб',0)], columns=['user_client_id','session_id','sku','timestamp','action_type','search_query','is_cart_add']).assign(action_family='cart')
+        result = store.build_online_features(history,pd.Timestamp('2026-02-01'),catalog.loc[catalog['sku'].eq(1)])
+        self.assertEqual(result['sku'].tolist(),[1])
+
     def test_semantics_and_joint_distinct_purchases(self):
         catalog=pd.DataFrame({'sku':[1,2,3,4], 'sku_name':['Яйца Ферма С0','Яйца Поле С0','Фарш свиной','Фарш говяжий'], 'brand':['Ферма','Поле','',''], 'category':['eggs','eggs','meat','meat']})
         rows=[('u','a',1,'2026-01-01'),('u','b',2,'2026-01-08'),('u','c',3,'2026-01-15'),('u','c',4,'2026-01-15')]
