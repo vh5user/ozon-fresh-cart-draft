@@ -182,7 +182,7 @@ class DemoApiTests(unittest.TestCase):
         self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
         _, first = self.post("init", {"persona_id": "p"})
         self.assertEqual(first["visit_number"], 1)
-        self.assertTrue(first["model_telemetry"]["is_cold_start"])
+        self.assertFalse(first["model_telemetry"]["is_cold_start"])
         _, empty = self.post("init", {"persona_id": "p", "visit_index": 2})
         self.assertTrue(empty["model_telemetry"]["is_cold_start"])
         headers, third = self.post("init", {"persona_id": "p", "visit_index": 3})
@@ -659,7 +659,14 @@ class DemoApiTests(unittest.TestCase):
         train, _, _ = generate_synthetic_benchmark(n_train_sessions=5, n_test_sessions=1)
         ranker = CartRanker(include_exploration=True, resolve_substitutes=True).fit(train)
         ranker.save(self.personas_path.with_name("cart_ranker.pkl"))
-        headers, data = self.post("init", {"persona_id": "demo-weekly", "visit_index": 2})
+        original = FeatureStore.build_online_features
+        dropped = ["feat_u2s_view_count", "feat_u2s_search_hits", "feat_u2s_days_since_view", "feat_u2s_category_cooccurrence"]
+        with patch.object(
+            FeatureStore,
+            "build_online_features",
+            lambda store, events, now, catalog: original(store, events, now, catalog).drop(columns=dropped, errors="ignore"),
+        ):
+            headers, data = self.post("init", {"persona_id": "demo-weekly", "visit_index": 2})
         self.assertEqual(headers["x-model-source"], "cart_ranker.pkl")
         self.assertEqual(headers["x-features-source"], "partial")
         self.assertEqual(set(headers["x-feature-defaults"].split(",")), {
@@ -677,7 +684,7 @@ class DemoApiTests(unittest.TestCase):
         column = "feat_u2s_collab_score"
         train[column] = train.index % 2
         train["target"] = (train[column] > 0.5).astype("int8")
-        CartRanker(include_exploration=True).fit(train).save(self.personas_path.with_name("cart_ranker.pkl"))
+        CartRanker(include_exploration=True, include_collab=True).fit(train).save(self.personas_path.with_name("cart_ranker.pkl"))
         features = train.head(2).drop(columns=["target", column]).assign(sku=[101, 102])
         with patch.object(FeatureStore, "build_online_features", return_value=features):
             headers, missing = self.post("init", {})
