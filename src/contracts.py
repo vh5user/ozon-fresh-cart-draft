@@ -1,5 +1,5 @@
 """
-Межмодульные контракты данных, валидатор схем и генератор контрольного бенчмарка (п. 3.1 - 3.4 ARCHITECTURE.md).
+Межмодульные контракты данных, валидатор схем и контрольный бенчмарк (п. 3.1 - 3.4 ARCHITECTURE.md).
 Зона ответственности: U4.
 """
 
@@ -122,17 +122,18 @@ def validate_api_session_response(payload: dict[str, Any]) -> bool:
 
 
 def generate_synthetic_benchmark(
-    n_train_sessions: int = 420,
-    n_test_sessions: int = 240,
+    n_train_sessions: int = 560,
+    n_test_sessions: int = 280,
     seed: int = 42,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Формирует контрольные выборки (train_features_df, test_features_df, test_targets_df)
-    с эффектами Спринта 3:
-      1. Взаимозаменяемые субституты (2 бренда яиц С0 с близкими историческими признаками,
-         где без фильтрации оба попадают в черновик, хотя пользователь покупает только один).
-      2. Комплементарные товары одной категории (свиной и говяжий фарш, покупаемые вместе).
-      3. Сигналы неподтвержденного интереса (сильный интерес view+search против случайных одиночных просмотров).
+    с воспроизводимыми эффектами всех 8 этапов:
+      1. Циклы потребления и неоднородность размера визита.
+      2. Взаимозаменяемые субституты (яйца С0 разных брендов) против комплементов (два вида фарша).
+      3. Неподтверждённый интерес (view, search без прошлой покупки).
+      4. Коллаборативная близость Item-to-Item (feat_u2s_collab_score) для новинок без просмотров.
+      5. Когорты глубины истории пользователей (Cold: 0-1, Warm: 2-5, Heavy: 6+ визитов).
     """
     rng = np.random.default_rng(seed)
 
@@ -142,11 +143,23 @@ def generate_synthetic_benchmark(
 
         for s_idx in range(start_idx, start_idx + n_sessions):
             session_id = f"sess_{s_idx:04d}"
-            user_id = int((s_idx % 60) + 1000)
-            visit_scale = float(rng.choice([0.55, 1.0, 1.45], p=[0.30, 0.50, 0.20]))
-            avg_cart_size = round(5.2 * visit_scale, 2)
+            user_id = int((s_idx % 75) + 1000)
+
+            cohort = rng.choice(["cold", "warm", "heavy"], p=[0.20, 0.35, 0.45])
+            if cohort == "cold":
+                hist_visits = int(rng.choice([0, 1]))
+                visit_scale = float(rng.choice([0.55, 0.85], p=[0.60, 0.40]))
+            elif cohort == "warm":
+                hist_visits = int(rng.integers(2, 6))
+                visit_scale = float(rng.choice([0.65, 1.0, 1.3], p=[0.30, 0.50, 0.20]))
+            else:
+                hist_visits = int(rng.integers(6, 22))
+                visit_scale = float(rng.choice([0.60, 1.0, 1.45], p=[0.25, 0.50, 0.25]))
+
+            avg_cart_size = round(5.0 * visit_scale, 2)
             is_weekend = int((s_idx % 7) in (5, 6))
             n_cands = int(rng.integers(16, 24))
+            first_new_idx = int(n_cands * 0.68)
 
             comp_active = bool(rng.random() < 0.65 * visit_scale)
             shared_egg_days = float(rng.integers(6, 9))
@@ -154,12 +167,14 @@ def generate_synthetic_benchmark(
 
             for c_idx in range(n_cands):
                 sku = int(10000 + c_idx * 7 + (user_id % 13))
-                is_new = int(c_idx >= int(n_cands * 0.72))
+                is_cold_user = cohort == "cold" and hist_visits == 0
+                is_new = int(is_cold_user or (c_idx >= first_new_idx))
                 category_id = int(c_idx // 2)
+                collab_score = 0.0
+                source_collab = 0
 
-                if c_idx in (0, 1):
-                    # Субституты (2 бренда яиц С0): оба имеют высокий скор в истории,
-                    # поэтому без фильтра субститутов (Этап 4) оба попадают в черновик, но покупается только один (c_idx == 0)
+                if not is_cold_user and c_idx in (0, 1):
+                    # Субституты (2 бренда яиц С0)
                     semantic_group = int(100 + (user_id % 13))
                     cat_cooc = round(float(rng.uniform(0.0, 0.05)), 4)
                     buy_rate = 0.68 if c_idx == 0 else 0.64
@@ -170,9 +185,9 @@ def generate_synthetic_benchmark(
                     maturity = round(days_since_last / avg_interval, 4)
                     view_cnt, search_hits, days_since_view = 1, 0, 6.0
                     source_habit, source_search, source_cold = 1, 0, 0
-                    true_prob = 0.86 if c_idx == 0 else 0.02
-                elif c_idx in (2, 3):
-                    # Комплементы одной категории (свиной и говяжий фарш): разная семантика, высокая совместная покупка
+                    true_prob = 0.85 if c_idx == 0 else 0.03
+                elif not is_cold_user and c_idx in (2, 3):
+                    # Комплементы одной категории (свиной и говяжий фарш)
                     semantic_group = int(200 + c_idx * 10 + (user_id % 13))
                     cat_cooc = round(float(rng.uniform(0.70, 0.92)), 4)
                     buy_rate = 0.62 if c_idx == 2 else 0.59
@@ -197,6 +212,7 @@ def generate_synthetic_benchmark(
                     search_hits = 0
                     days_since_view = float(rng.integers(3, 15))
                     source_habit, source_search, source_cold = 1, 0, 0
+                    collab_score = float(np.clip(rng.uniform(0.05, 0.35), 0.0, 1.0))
 
                     if maturity < 0.45:
                         cycle_mult = 0.10
@@ -204,41 +220,62 @@ def generate_synthetic_benchmark(
                         cycle_mult = 1.45
                     else:
                         cycle_mult = 0.70
-                    true_prob = float(np.clip(buy_rate * cycle_mult * visit_scale, 0.01, 0.92))
+                    cohort_reliability = 0.80 if cohort == "warm" else 1.05
+                    true_prob = float(np.clip(buy_rate * cycle_mult * visit_scale * cohort_reliability, 0.01, 0.92))
                 else:
                     # Новые товары (is_new_item = 1):
-                    # 1) Сильный интерес (много просмотров + поиск) -> высокая конверсия (~0.74)
-                    # 2) Слабый случайный просмотр (1-2 просмотра без поиска) -> низкая конверсия (~0.14),
-                    #    поэтому при слишком низком пороге tau < 0.45 они дают ложные срабатывания!
+                    # 1) Сильный интерес (view + search)
+                    # 2) Слабый случайный просмотр (шум)
+                    # 3) Коллаборативные рекомендации Item-to-Item без предварительных просмотров
+                    # 4) Холодный популярный фон
                     semantic_group = int(500 + c_idx * 10 + (user_id % 13))
                     cat_cooc = 0.30
                     buy_rate, avg_interval, days_since_last = 0.0, 14.0, 999.0
                     in_last_cart, time_decay, maturity = 0, 0.0, 0.0
 
-                    first_new_idx = int(n_cands * 0.72)
-                    if c_idx == first_new_idx and rng.random() < 0.75:
-                        # Сильный интерес
+                    if c_idx == first_new_idx and not is_cold_user and rng.random() < 0.72:
                         view_cnt = int(rng.integers(4, 8))
                         search_hits = int(rng.integers(1, 3))
                         days_since_view = float(rng.integers(1, 3))
                         source_habit, source_search, source_cold = 0, 1, 0
+                        collab_score = float(rng.uniform(0.10, 0.35))
                         true_prob = 0.74
-                    elif c_idx in (first_new_idx + 1, first_new_idx + 2):
-                        # Слабый случайный просмотр (шум при низком пороге tau < 0.48)
+                    elif c_idx in (first_new_idx + 1, first_new_idx + 2) and not is_cold_user:
                         view_cnt = int(rng.integers(2, 4))
                         search_hits = 0
                         days_since_view = float(rng.integers(3, 7))
                         source_habit, source_search, source_cold = 0, 1, 0
+                        collab_score = float(rng.uniform(0.02, 0.18))
                         true_prob = 0.15
-                    else:
+                    elif c_idx == first_new_idx + 3 and rng.random() < 0.70:
+                        # Сильный Item-to-Item сигнал без просмотров (Этап 7!)
                         view_cnt = 0
                         search_hits = 0
                         days_since_view = 30.0
+                        source_habit, source_search, source_cold = 0, 0, 0
+                        source_collab = 1
+                        collab_score = float(rng.uniform(0.58, 0.94))
+                        true_prob = float(np.clip(0.32 + 0.45 * collab_score, 0.48, 0.78))
+                    elif is_cold_user and c_idx < 3:
+                        # Хиты холодного старта для новых пользователей без истории
+                        view_cnt, search_hits, days_since_view = 0, 0, 30.0
                         source_habit, source_search, source_cold = 0, 0, 1
-                        true_prob = 0.03
+                        collab_score = float(rng.uniform(0.0, 0.12))
+                        true_prob = 0.42
+                    else:
+                        view_cnt, search_hits, days_since_view = 0, 0, 30.0
+                        source_habit, source_search, source_cold = 0, 0, 1
+                        collab_score = float(rng.uniform(0.0, 0.22))
+                        true_prob = 0.04
 
-                sku_pop = float(rng.uniform(0.05, 0.55))
-                raw_score = float(np.clip(0.5 + 0.5 * time_decay if is_new == 0 else 0.45 * sku_pop, 0.01, 0.99))
+                sku_pop = float(rng.uniform(0.05, 0.55)) if not (is_cold_user and c_idx < 3) else float(rng.uniform(0.68, 0.95))
+                raw_score = float(
+                    np.clip(
+                        0.5 + 0.5 * time_decay if is_new == 0 else max(0.45 * sku_pop, 0.65 * collab_score),
+                        0.01,
+                        0.99,
+                    )
+                )
                 target = int(rng.random() < true_prob)
 
                 feat_rows.append(
@@ -248,7 +285,7 @@ def generate_synthetic_benchmark(
                         "sku": sku,
                         "source_habit": np.int8(source_habit),
                         "source_search": np.int8(source_search),
-                        "source_collab": np.int8(is_new),
+                        "source_collab": np.int8(source_collab),
                         "source_cold": np.int8(source_cold),
                         "candidate_raw_score": np.float32(raw_score),
                         "is_new_item": np.int8(is_new),
@@ -260,6 +297,7 @@ def generate_synthetic_benchmark(
                         "feat_cycle_avg_interval": avg_interval,
                         "feat_cycle_maturity": maturity,
                         "feat_user_avg_cart_size": avg_cart_size,
+                        "feat_user_history_visits": np.int32(hist_visits),
                         "feat_sku_popularity": round(sku_pop, 4),
                         "feat_ctx_is_weekend": np.int8(is_weekend),
                         "feat_sku_category_id": np.int32(category_id),
@@ -268,6 +306,7 @@ def generate_synthetic_benchmark(
                         "feat_u2s_view_count": np.int32(view_cnt),
                         "feat_u2s_search_hits": np.int32(search_hits),
                         "feat_u2s_days_since_view": np.float32(days_since_view),
+                        "feat_u2s_collab_score": np.float32(round(collab_score, 4)),
                     }
                 )
                 if target == 1:
