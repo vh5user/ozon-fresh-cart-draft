@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from src.data_and_personas import (
-    ACTIONS, CatalogSearcher, build_tables, category_pair_statistics, clean_events, enrich_catalog,
+    ACTIONS, CatalogSearcher, build_tables, build_item_to_item, item_to_item_index, category_pair_statistics, clean_events, enrich_catalog,
     inspect_raw_data, interest_before_first_add,
     load_raw_data, run_data_pipeline, select_personas, sessionize_events, regular_cycles,
 )
@@ -41,6 +41,21 @@ def profile_fixture() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 
 
 class DataTests(unittest.TestCase):
+    def test_item_to_item_binary_counts_support_and_top_k(self) -> None:
+        targets = pd.DataFrame([
+            (1, 1, 10), (1, 1, 10), (1, 1, 20), (1, 1, 30),
+            (2, 1, 10), (2, 1, 20), (2, 1, 30), (3, 1, 10),
+            (1, 2, 20), (1, 2, 99),
+        ], columns=["session_id", "user_client_id", "sku"])
+        catalog = pd.DataFrame({"sku": [10, 20, 30, 40]})
+        graph = build_item_to_item(targets, catalog)
+        self.assertEqual(list(zip(graph.sku_a, graph.sku_b)), [(10, 20), (10, 30), (20, 30)])
+        self.assertEqual(graph.support.tolist(), [2, 2, 2])
+        np.testing.assert_allclose(graph.cosine, [2 / 3, 2 / np.sqrt(6), 2 / np.sqrt(6)])
+        self.assertEqual(item_to_item_index(graph, 1)[30][0][0], 10)
+        self.assertTrue(build_item_to_item(targets, catalog, 3).empty)
+        self.assertTrue(build_item_to_item(targets.iloc[:0], catalog).empty)
+
     def test_pair_patterns_are_personal_and_train_only(self) -> None:
         catalog = enrich_catalog(pd.DataFrame({"sku": [10, 20, 30], "sku_name": ["Сыр", "Сыр", "Чай"],
                                                 "category": ["Сыры", "Сыры", "Напитки"]}))
@@ -164,6 +179,18 @@ class DataTests(unittest.TestCase):
                 actual = set(targets.loc[targets.session_id.eq(session_id), "sku"])
                 self.assertEqual({i["sku"] for i in visit["items"]}, actual)
                 self.assertTrue(all(i["qty"] == 1 for i in visit["items"]))
+        self.assertEqual(original[0]["demo_presets"], altered[0]["demo_presets"])
+        presets = original[0]["demo_presets"]
+        self.assertEqual([p["preset_id"] for p in presets], ["cold", "addition_1", "addition_2"])
+        self.assertEqual(presets[1]["init"], presets[2]["init"])
+        self.assertEqual(presets[1]["purchase"]["items"][0], presets[2]["purchase"]["items"][0])
+        self.assertNotEqual(presets[1]["purchase"]["items"][1], presets[2]["purchase"]["items"][1])
+        self.assertEqual([p["purchase"]["days_passed"] for p in presets[1:]], [7, 7])
+        for profile in altered:
+            for visit in profile["visits"]:
+                for item in visit["items"]:
+                    self.assertIn(item["sku"], catalog.sku.tolist())
+                    self.assertEqual(item["sku_name"], catalog.set_index("sku").loc[item["sku"], "sku_name"])
         json.dumps(original, allow_nan=False)
         with self.assertRaises(ValueError):
             select_personas(meta.head(1), targets.head(1), catalog)
@@ -208,7 +235,7 @@ class DataTests(unittest.TestCase):
                     frame = raw_events(rows).astype({"user_id": "Int64", "item_id": "Int64", "timestamp": "datetime64[ns]", "action_type": "string", "search_query": "string"})
                     frame.to_parquet(directory / "part.parquet", index=False)
             run_data_pipeline(str(raw), str(processed), val_start="2024-04-01", test_start="2024-04-20")
-            self.assertEqual(len(list(processed.glob("*.parquet"))), 4)
+            self.assertEqual(len(list(processed.glob("*.parquet"))), 5)
             products = pd.read_parquet(processed / "sku_catalog_clean.parquet")
             self.assertTrue(products["semantic_signature"].notna().all())
             self.assertEqual(str(products["semantic_group"].dtype), "int64")
