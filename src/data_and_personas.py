@@ -263,6 +263,95 @@ def regular_cycles(history: pd.DataFrame) -> pd.DataFrame:
     return cycles.loc[keep].sort_values(["cv", "count"], ascending=[True, False], kind="stable")
 
 
+def build_item_to_item(train_targets: pd.DataFrame, catalog: pd.DataFrame,
+                       min_support: int = 2) -> pd.DataFrame:
+    """Разреженная матрица в виде списка ребер sku_a < sku_b.
+
+    Передавать только завершенные обучающие визиты, например срез targets по train
+    или прошлые to_cart из FeatureStore.fit. Бинарная матрица визит–SKU учитывает
+    каждое добавление один раз. support — число общих визитов.
+    """
+    from scipy.sparse import csr_matrix
+
+    if type(min_support) is not int or min_support < 2:
+        raise ValueError("min_support должен быть целым числом >= 2.")
+    rows = train_targets
+    if "target" in rows:
+        rows = rows.loc[rows["target"].eq(1)]
+    rows = rows.loc[rows["sku"].isin(catalog["sku"]), [*KEYS, "sku"]]
+    rows = rows.drop_duplicates()
+    skus, sku_ids = np.unique(rows["sku"].to_numpy(dtype="int64"), return_inverse=True)
+    visits = rows.groupby(KEYS, sort=False).ngroup().to_numpy(dtype="int64")
+    incidence = csr_matrix((np.ones(len(rows), dtype="int64"), (visits, sku_ids)),
+                           shape=(rows[KEYS].drop_duplicates().shape[0], len(skus)))
+    counts = (incidence.T @ incidence).tocoo()
+    frequency = np.asarray(incidence.sum(axis=0)).ravel()
+    keep = (counts.row < counts.col) & (counts.data >= min_support)
+    a, b, support = counts.row[keep], counts.col[keep], counts.data[keep]
+    cosine = support / np.sqrt(frequency[a].astype(float) * frequency[b])
+    return pd.DataFrame({"sku_a": skus[a], "sku_b": skus[b], "support": support,
+                         "visits_a": frequency[a], "visits_b": frequency[b],
+                         "cosine": cosine}).sort_values(["sku_a", "sku_b"], ignore_index=True)
+
+
+def item_to_item_index(edges: pd.DataFrame, top_k: int = 15) -> dict[int, list[tuple[int, float]]]:
+    """Преобразует ребра (в том числе из item_to_item.parquet) в индекс U2.
+
+    Формат sku -> [(neighbor_sku, cosine), ...], симметричные связи до отсечения
+    top_k, одинаковые оценки разрешаются по возрастанию SKU.
+    """
+    if type(top_k) is not int or top_k < 1:
+        raise ValueError("top_k должен быть положительным целым.")
+    pairs = edges[["sku_a", "sku_b", "cosine"]]
+    reverse = pairs.rename(columns={"sku_a": "sku_b", "sku_b": "sku_a"})
+    neighbors = pd.concat([pairs, reverse]).sort_values(
+        ["sku_a", "cosine", "sku_b"], ascending=[True, False, True])
+    neighbors = neighbors.groupby("sku_a", sort=False).head(top_k)
+    result = {}
+    for sku, group in neighbors.groupby("sku_a", sort=False):
+        result[int(sku)] = [(int(b), float(score)) for b, score in
+                            group[["sku_b", "cosine"]].itertuples(index=False, name=None)]
+    return result
+
+
+def build_demo_presets(personas: list[dict], train: pd.DataFrame,
+                       catalog: pd.DataFrame) -> list[dict]:
+    """Готовые тела init и purchase для U3, одинаковая база и разные добавки.
+
+    Для purchase добавить playground_session_id и expected_visit_number из init.
+    Используем один ранний шаг реального профиля и товары из каталога, которых
+    нет в его истории. Добавки выбираем по популярности на предшествующих визитах.
+    """
+    presets = [{"preset_id": "cold", "title": "Новый пользователь", "init": {}}]
+    if not personas or train.empty:
+        return presets
+    profile = personas[0]
+    history: set[int] = set()
+    train_end = train["session_start_ts"].max()
+    for previous, current in zip(profile["visits"], profile["visits"][1:]):
+        history.update(item["sku"] for item in previous["items"])
+        current_ts = pd.Timestamp(current["timestamp"])
+        if current_ts > train_end:
+            break
+        if not previous["items"]:
+            continue
+        base = previous["items"][0]["sku"]
+        earlier = train.loc[train["session_start_ts"].lt(current_ts) & ~train["sku"].isin(history)]
+        popularity = earlier.groupby("sku").size().sort_index().sort_values(ascending=False, kind="stable")
+        # Для малой тестовой витрины используем остальные SKU справочника.
+        choices = list(dict.fromkeys([*popularity.index, *sorted(set(catalog["sku"]) - history)]))
+        if len(choices) < 2:
+            continue
+        init = {"persona_id": profile["persona_id"], "visit_index": current["visit_index"]}
+        names = catalog.set_index("sku")["sku_name"]
+        for i, sku in enumerate(choices[:2], 1):
+            presets.append({"preset_id": f"addition_{i}", "title": f"База + {names[sku]}", "init": init.copy(),
+                            "purchase": {"items": [{"sku": int(base), "qty": 1}, {"sku": int(sku), "qty": 1}],
+                                         "days_passed": 7}})
+        break
+    return presets
+
+
 def select_personas(
     sessions: pd.DataFrame, targets: pd.DataFrame, catalog: pd.DataFrame, count: int = 4,
 ) -> list[dict]:
@@ -273,6 +362,10 @@ def select_personas(
     """
     if type(count) is not int or not 3 <= count <= 5:
         raise ValueError("Нужно от 3 до 5 профилей.")
+    # Для демонстрации нельзя выдавать товары, отсутствующие в справочнике.
+    # Реальные витрины targets/events при этом сохраняются без изменений.
+    targets = targets.loc[targets["sku"].isin(catalog["sku"])]
+    metadata = catalog.set_index("sku")[["sku_name", "category"]].to_dict("index")
     carts = targets.merge(sessions, on=KEYS, validate="many_to_one")
     train = carts.loc[carts["split"].eq("train")].sort_values(["user_client_id", "session_start_ts", "sku"])
     visits = train.groupby("user_client_id")["session_id"].nunique()
@@ -328,10 +421,11 @@ def select_personas(
             current = row.session_start_ts
             profile_visits.append({"visit_index": index, "timestamp": current.isoformat(),
                                    "days_since_prev": 0 if previous is None else (current - previous).total_seconds() / 86400,
-                                   "items": [{"sku": int(sku), "qty": 1} for sku in sorted(user_targets.get(row.session_id, []))]})
+                                   "items": [{"sku": int(sku), "qty": 1, **metadata[sku]} for sku in sorted(user_targets.get(row.session_id, []))]})
             previous = current
         result.append({"persona_id": f"user_{user}", "title": title, "description": description,
                        "user_client_id": user, "visits": profile_visits})
+    result[0]["demo_presets"] = build_demo_presets(result, train, catalog)
     return result
 
 
@@ -360,6 +454,10 @@ def run_data_pipeline(raw_data_dir: str, processed_data_dir: str, **kwargs) -> N
                           observation_start=inventory["date"].min(), observation_end=inventory["date"].max() + pd.Timedelta(days=1))
     personas = select_personas(tables["sessions_meta"], tables["session_targets"], catalog, kwargs.get("persona_count", 4))
     save_artifacts(tables, personas, processed_data_dir)
+    train = tables["sessions_meta"].loc[lambda m: m["split"].eq("train"), KEYS]
+    train_targets = tables["session_targets"].merge(train, on=KEYS, validate="many_to_one")
+    graph = build_item_to_item(train_targets, catalog)
+    graph.to_parquet(Path(processed_data_dir) / "item_to_item.parquet", index=False)
 
 
 class CatalogSearcher:

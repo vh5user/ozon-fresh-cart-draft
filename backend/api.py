@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import cache, lru_cache
@@ -19,7 +20,7 @@ from pydantic import BaseModel, StrictInt, StrictStr
 
 from src.contracts import CONTRACT_SCHEMAS, validate_contract
 from src.data_and_personas import CatalogSearcher
-from src.explainer import CartExplainer
+from src.explainer import CartExplainer, collaborative_candidates
 from src.feature_store import FeatureStore
 from src.modeling_and_eval import CartRanker
 
@@ -72,6 +73,7 @@ _DEMO_PROFILES = [
     },
 ]
 
+_CatalogRows = tuple[tuple[int, str, str], ...]
 _DEMO_CATALOG = [
     (101, "Молоко 3,2%", "Молочные продукты"),
     (102, "Хлеб пшеничный", "Выпечка"),
@@ -98,6 +100,12 @@ class InitRequest(BaseModel, extra="forbid"):
     visit_index: StrictInt = 1
 
 
+class PresetRequest(BaseModel, extra="forbid"):
+    """Запуск готового сценария без переопределения профиля или покупки."""
+
+    preset_id: StrictStr
+
+
 class PurchaseItem(BaseModel, extra="forbid"):
     """Позиция после правок покупателя."""
 
@@ -105,12 +113,17 @@ class PurchaseItem(BaseModel, extra="forbid"):
     qty: StrictInt
 
 
-class PurchaseRequest(BaseModel, extra="forbid"):
+class _Order(BaseModel, extra="forbid"):
+    """Общие поля покупки в настройках пресета и в запросе клиента."""
+
+    items: list[PurchaseItem]
+    days_passed: StrictInt
+
+
+class PurchaseRequest(_Order):
     """Номер текущего визита позволяет безопасно повторить покупку после потери ответа."""
 
     playground_session_id: StrictStr
-    items: list[PurchaseItem]
-    days_passed: StrictInt
     expected_visit_number: StrictInt | None = None
 
 
@@ -120,7 +133,7 @@ class _Visit:
 
     number: int
     date: pd.Timestamp
-    items: list[dict[str, int]]
+    items: list[dict]
     days_passed: float
 
     def summary(self) -> dict:
@@ -146,6 +159,14 @@ class _Session:
     interest: pd.DataFrame | None = None
     last_purchase_response: JSONResponse | None = None
 
+    def after_purchase(self, items: list[dict], days: int) -> "_Session":
+        """Готовит следующий визит, сохраняя исходный срез событий и историю до расчета."""
+        visit = _Visit(self.number, self.date, items, days)
+        return replace(
+            self, number=self.number + 1, date=_next_date(self.date, days),
+            history=[*self.history, visit], last_purchase_response=None,
+        )
+
     def replay_purchase(self, number: int, quantities: dict[int, int], days_passed: int) -> JSONResponse:
         """Возвращает последний успешный ответ только при совпадении визита и покупки."""
         if self.last_purchase_response is not None:
@@ -158,7 +179,23 @@ class _Session:
                 return self.last_purchase_response
         raise HTTPException(409, "Номер визита не совпадает с текущим.")
 
-    def model_inputs(self, catalog: pd.DataFrame, demo: bool) -> tuple[pd.DataFrame, pd.DataFrame]:
+    def history_catalog(self, catalog: pd.DataFrame) -> _CatalogRows:
+        """Дополняет демокаталог карточками только из завершенных покупок этой сессии."""
+        products = {row["sku"]: row for row in catalog.to_dict("records")}
+        metadata: dict[int, dict[str, str]] = {}
+        for visit in self.history:
+            for item in visit.items:
+                product = metadata.setdefault(item["sku"], {})
+                for key in ("sku_name", "category"):
+                    if _is_nonblank(item.get(key)):
+                        product[key] = item[key]
+        for sku, fields in metadata.items():
+            # При совпадении номера разные товары не должны делить карточку.
+            if sku not in products or any(products[sku][key] != value for key, value in fields.items()):
+                products[sku] = {"sku": sku, "sku_name": f"Товар {sku}", "category": "Без категории", **fields}
+        return tuple((sku, row["sku_name"], row["category"]) for sku, row in sorted(products.items()))
+
+    def model_events(self, catalog: pd.DataFrame) -> pd.DataFrame:
         """Объединяет прошлый интерес с одной записью на каждую купленную позицию."""
         rows = [
             (self.user_id, pd.Timestamp(visit.date.value), "to_cart", "to_cart", None,
@@ -168,19 +205,12 @@ class _Session:
         events = pd.DataFrame(rows, columns=CONTRACT_SCHEMAS["events_sessionized"]).astype(
             {**_EVENT_DTYPES, "timestamp": "datetime64[ns]"}
         )
-        known = events["sku"].isin(catalog["sku"])
-        if demo and not known.all():
-            extra = events.loc[~known, ["sku"]].drop_duplicates().astype({"sku": "int64"})
-            extra["sku_name"] = "Товар " + extra["sku"].astype(str)
-            extra["category"] = "Без категории"
-            catalog = pd.concat([catalog, extra], ignore_index=True)
-        else:
-            events = events.loc[known]
+        events = events.loc[events["sku"].isin(catalog["sku"])]
         if self.interest is not None and not self.interest.empty:
             # Поиск без SKU тоже нужен U2. Фильтр по каталогу относится только к покупкам.
             events = self.interest if events.empty else pd.concat([self.interest, events], ignore_index=True)
             events = events.sort_values("timestamp", kind="stable", ignore_index=True)
-        return events, catalog
+        return events
 
 
 @dataclass
@@ -295,7 +325,7 @@ def _read_profiles(path: Path) -> tuple[list[dict], dict[str, str]]:
         raise HTTPException(500, "Не удалось загрузить профили.") from None
 
 
-def _initial_session(request: InitRequest, personas_path: Path) -> _Session:
+def _initial_session(request: InitRequest, profiles: list[dict]) -> _Session:
     """Берет дату текущего шага и только завершенные покупки профиля."""
     if request.visit_index < 1:
         raise HTTPException(422, "Номер визита должен быть положительным.")
@@ -305,7 +335,6 @@ def _initial_session(request: InitRequest, personas_path: Path) -> _Session:
         start = pd.Timestamp.now(tz="UTC").tz_localize(None).floor("s")
         return _Session(0, 1, start, train_cutoff=start)
 
-    profiles, _ = _read_profiles(personas_path)
     profile = next((p for p in profiles if p["persona_id"] == request.persona_id), None)
     if profile is None:
         raise HTTPException(404, "Профиль не найден.")
@@ -329,6 +358,95 @@ def _initial_session(request: InitRequest, personas_path: Path) -> _Session:
     return _Session(
         profile["user_client_id"], request.visit_index, dates[-1], train_cutoff=dates[-1], history=history
     )
+
+
+def _next_date(date: pd.Timestamp, days: int) -> pd.Timestamp:
+    """Проверяет границу времени, которую поддерживает матрица признаков."""
+    try:
+        return (date + pd.Timedelta(days=days)).as_unit("ns")
+    except (ValueError, OverflowError) as error:
+        raise HTTPException(422, "Дата следующего визита вне допустимого диапазона.") from error
+
+
+def _configured_presets(profiles: list[dict]) -> dict[str, dict]:
+    """Проверяет пару U1 до разрешения покупки SKU, которых нет в демокаталоге."""
+    result: dict[str, dict] = {}
+    pair = []
+    for profile in profiles:
+        presets = profile.get("demo_presets", [])
+        if not isinstance(presets, list):
+            raise ValueError("Ожидается список пресетов.")
+        for preset in presets:
+            if not isinstance(preset, dict) or not _is_nonblank(preset.get("title")):
+                raise ValueError("Не задано название пресета.")
+            key = preset.get("preset_id")
+            if key not in ("cold", "addition_1", "addition_2") or key in result:
+                raise ValueError("Неверный или повторный идентификатор пресета.")
+            result[key] = preset
+            if key == "cold":
+                if set(preset) != {"preset_id", "title", "init"} or preset["init"] != {}:
+                    raise ValueError("У нового пользователя не должно быть истории.")
+                continue
+            if set(preset) != {"preset_id", "title", "init", "purchase"}:
+                raise ValueError("Неверные поля пресета с добавкой.")
+            start = _initial_session(InitRequest(**preset["init"]), profiles)
+            order = _Order(**preset["purchase"])
+            # Pydantic 1 также принимает список пар вместо JSON-объекта.
+            if not all(isinstance(item, dict) for item in preset["purchase"]["items"]):
+                raise ValueError("Позиции пресета должны быть объектами.")
+            known = {item["sku"] for visit in start.history for item in visit.items}
+            if (len(order.items) != 2 or order.days_passed < 1 or any(item.qty < 1 for item in order.items)
+                    or order.items[0].sku not in known or order.items[1].sku in known
+                    or not -(2**63) <= order.items[1].sku < 2**63):
+                raise ValueError("Неверная покупка в пресете.")
+            _next_date(start.date, order.days_passed)
+            pair.append((preset["init"], order.days_passed, order.items[0], order.items[1].sku))
+    if pair and (len(pair) != 2 or pair[0][:3] != pair[1][:3] or pair[0][3] == pair[1][3]):
+        raise ValueError("Добавки должны отличаться при одной базе и одном интервале.")
+    return result
+
+
+def _preset_starts(profiles: list[dict], skus: pd.Index, demo: bool) -> Iterator[tuple[dict, int]]:
+    """Для каждого профиля выбирает первый визит после доступной покупки."""
+    for profile in profiles:
+        visits = sorted(profile["visits"], key=lambda visit: visit["visit_index"])
+        for previous, current in zip(visits, visits[1:]):
+            base = next((row["sku"] for row in previous["items"] if demo or row["sku"] in skus), None)
+            if base is not None:
+                yield {"persona_id": profile["persona_id"], "visit_index": current["visit_index"]}, base
+                break
+
+
+def _presets(profiles: list[dict], catalog: pd.DataFrame, demo: bool) -> dict[str, dict]:
+    """Использует добавки U1, а при их отсутствии выбирает два новых товара из каталога."""
+    configured = _configured_presets(profiles)
+    cold = {"preset_id": "cold", "title": "Новый пользователь", "init": {}}
+    result = {"cold": configured.get("cold", cold)}
+    skus = pd.Index(catalog["sku"])
+    additions = [preset for key, preset in configured.items() if key != "cold"]
+    for init, base in _preset_starts(profiles, skus, demo):
+        start = _initial_session(InitRequest(**init), profiles)
+        result.setdefault("regular", {"preset_id": "regular", "title": "Регулярные покупки", "init": init})
+        if start.date.value + pd.Timedelta(days=7).value > pd.Timestamp.max.value:
+            continue
+        item = {"sku": base, "qty": 1}
+        if "day_1" not in result:
+            for days, title in ((1, "Через 1 день"), (7, "Через 7 дней")):
+                key = f"day_{days}"
+                result[key] = {"preset_id": key, "title": title, "init": init,
+                               "purchase": {"items": [item], "days_passed": days}}
+        if additions and (demo or all(row["sku"] in skus for p in additions for row in p["purchase"]["items"])):
+            result.update(configured)
+            break
+        history = {row["sku"] for visit in start.history for row in visit.items}
+        choices = catalog.loc[~catalog["sku"].isin(history), ["sku", "sku_name"]].head(2)
+        if len(choices) == 2:
+            for i, (sku, name) in enumerate(choices.itertuples(index=False, name=None), 1):
+                key = f"addition_{i}"
+                result[key] = {"preset_id": key, "title": f"База + {name}", "init": init,
+                               "purchase": {"items": [item, {"sku": int(sku), "qty": 1}], "days_passed": 7}}
+            break
+    return result
 
 
 def _train_events(data_dir: Path) -> pd.DataFrame:
@@ -398,6 +516,24 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         except (ValueError, RecursionError):
             raise HTTPException(500, "Не удалось загрузить профили.") from None
 
+    def available_presets(profiles: list[dict]) -> dict[str, dict]:
+        """Переводит ошибки конфигурации в ответ сервера без внутренних данных."""
+        index, source = catalog_index()
+        try:
+            return _presets(profiles, index.catalog, demo=source == "demo")
+        except (ValueError, TypeError, HTTPException, OverflowError) as error:
+            raise HTTPException(500, "Неверная конфигурация пресетов.") from error
+
+    @application.get("/api/presets")
+    def get_presets() -> JSONResponse:
+        """Показывает параметры сценариев, не открывая сессий."""
+        profiles, headers = _read_profiles(personas_path)
+        presets = available_presets(profiles)
+        try:
+            return JSONResponse(list(presets.values()), headers=headers)
+        except (ValueError, RecursionError) as error:
+            raise HTTPException(500, "Не удалось загрузить пресеты.") from error
+
     @cache
     def load_artifacts() -> tuple[pd.DataFrame, CartRanker, str]:
         """Читает данные и веса один раз из доверенной локальной папки."""
@@ -431,15 +567,16 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             raise HTTPException(500, "Не удалось загрузить историю профиля.") from error
 
     @lru_cache(maxsize=8)
-    def feature_store(end: int) -> tuple[FeatureStore, bool]:
-        """Переиспользует статистику для сессий с одинаковым срезом train."""
+    def feature_store(end: int, demo_rows: _CatalogRows | None) -> tuple[FeatureStore, bool, pd.DataFrame]:
+        """Переиспользует статистику при совпадении среза train и карточек товаров."""
         train, _, _ = load_artifacts()
         index, _ = catalog_index()
+        catalog = index.catalog if demo_rows is None else pd.DataFrame(demo_rows, columns=index.catalog.columns)
         past = train.iloc[:end]
         # При отсутствии покупок U2 заполняет выдачу товарами из справочника.
         purchases = past.loc[past["is_cart_add"] == 1, "sku"]
-        has_popularity = bool(purchases.isin(index.catalog["sku"]).any())
-        return FeatureStore().fit(past, index.catalog), has_popularity
+        has_popularity = bool(purchases.isin(catalog["sku"]).any())
+        return FeatureStore().fit(past, catalog), has_popularity, catalog
 
     def recommend(session: _Session) -> _Recommendations:
         """Строит признаки и выдачу для текущей даты без изменения состояния сессии."""
@@ -448,13 +585,22 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         try:
             cutoff = pd.Timestamp(session.train_cutoff.value)
             end = train["timestamp"].searchsorted(cutoff, side="left")
-            store, has_popularity = feature_store(int(end))
-            events, catalog = session.model_inputs(index.catalog, demo=source == "demo")
+            demo_rows = session.history_catalog(index.catalog) if source == "demo" else None
+            store, has_popularity, catalog = feature_store(int(end), demo_rows)
+            events = session.model_events(catalog)
             # Как у U1, в матрице время без часового пояса, приведенное к UTC.
             features = store.build_online_features(events, pd.Timestamp(session.date.value), catalog)
+            # В train могут остаться связи с товарами вне локального справочника.
+            features = features.loc[features["sku"].isin(catalog["sku"])]
             missing = {key: value for key, value in _RANKING_DEFAULTS.items() if key not in features}
-            defaults = missing if ranker.include_exploration or ranker.resolve_substitutes else {}
-            predictions = ranker.predict_and_size(features.assign(**defaults) if defaults else features)
+            defaults = missing.copy() if ranker.include_exploration or ranker.resolve_substitutes else {}
+            score = "feat_u2s_collab_score"
+            if score in ranker.feature_cols_ and score not in features:
+                defaults[score] = 0
+            if features.empty:
+                predictions = pd.DataFrame(columns=CONTRACT_SCHEMAS["ranked_predictions_df"])
+            else:
+                predictions = ranker.predict_and_size(features.assign(**defaults) if defaults else features)
             explainer = CartExplainer(
                 history=[visit.items for visit in session.history], has_popularity=has_popularity
             )
@@ -465,13 +611,17 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             "X-Catalog-Source": source,
             "X-Model-Source": model_source,
             "X-Train-Source": "empty" if end == 0 else "train",
-            "X-Features-Source": "partial" if missing else "full",
+            "X-Features-Source": "partial" if missing or defaults else "full",
             "X-History-Source": "events" if session.interest is not None else "purchases",
         }
         if defaults:
             headers["X-Feature-Defaults"] = ",".join(defaults)
         # Сам факт поиска еще не означает, что U2 нашел персональные товары.
-        personal = features["source_habit"].eq(1) | features["source_search"].eq(1)
+        personal = (
+            features["source_habit"].eq(1)
+            | features["source_search"].eq(1)
+            | collaborative_candidates(features)
+        )
         return _Recommendations(cart, headers, ranker.model_type, not personal.any())
 
     def session_response(session_id: str, session: _Session, hit_rate: float = 0.0) -> JSONResponse:
@@ -500,15 +650,36 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         return response
 
     @application.post("/api/session/init")
-    def init_session(request: InitRequest) -> JSONResponse:
-        """Открывает независимую сессию покупателя."""
-        session = _initial_session(request, personas_path)
+    def init_session(request: InitRequest | PresetRequest) -> JSONResponse:
+        """Запускает сценарий и сохраняет только итоговый визит."""
+        profiles = []
+        preset = {}
+        if isinstance(request, PresetRequest):
+            if not request.preset_id.strip():
+                raise HTTPException(422, "Укажите идентификатор пресета.")
+            profiles, _ = _read_profiles(personas_path)
+            preset = available_presets(profiles).get(request.preset_id)
+            if preset is None:
+                raise HTTPException(404, "Пресет не найден.")
+            request = InitRequest(**preset["init"])
+        elif request.persona_id is not None:
+            profiles, _ = _read_profiles(personas_path)
+        session = _initial_session(request, profiles)
         if request.persona_id is not None:
             events = profile_interest(session.user_id)
             if events is not None:
                 session.interest = _past_interest(events, session)
         with lock:
-            return session_response(uuid4().hex, session)
+            hit_rate = 0.0
+            if "purchase" in preset:
+                order = preset["purchase"]
+                items = [item.copy() for item in order["items"]]
+                if preset["preset_id"].startswith("addition_") and preset["title"].startswith("База + "):
+                    items[1]["sku_name"] = preset["title"].removeprefix("База + ")
+                draft = {row["sku"] for row in recommend(session).cart["draft"]}
+                hit_rate = len(draft.intersection(item["sku"] for item in items)) / len(items)
+                session = session.after_purchase(items, order["days_passed"])
+            return session_response(uuid4().hex, session, hit_rate)
 
     @application.post("/api/session/purchase")
     def purchase(request: PurchaseRequest) -> JSONResponse:
@@ -538,17 +709,7 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
                 unknown.difference_update(item["sku"] for visit in current.history for item in visit.items)
             if unknown:
                 raise HTTPException(422, "Товар не найден.")
-            try:
-                next_date = current.date + pd.Timedelta(days=request.days_passed)
-            except (ValueError, OverflowError) as error:
-                raise HTTPException(422, "Дата следующего визита вне допустимого диапазона.") from error
-
-            items = [dict(item) for item in request.items]
-            visit = _Visit(current.number, current.date, items, request.days_passed)
-            next_session = replace(
-                current, number=current.number + 1, date=next_date, history=[*current.history, visit],
-                last_purchase_response=None,
-            )
+            next_session = current.after_purchase([dict(item) for item in request.items], request.days_passed)
             hit_rate = len(skus & current.draft_skus) / len(skus)
             response = session_response(session_id, next_session, hit_rate)
             if expected is not None:

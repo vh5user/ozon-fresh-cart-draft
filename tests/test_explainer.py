@@ -216,6 +216,35 @@ class CartExplainerTest(unittest.TestCase):
         self.assertEqual(result["explore"][0]["reason_tag"], "model_score")
         self.assertNotIn("часто", str(result["explore"][0]["reason_text"]))
 
+    def test_collab_explains_joint_purchases_in_both_blocks(self) -> None:
+        """Для нового товара объясняем связь с покупками и показываем прогноз модели."""
+        for block, selected in (("draft", 1), ("explore", 0)):
+            with self.subTest(block=block):
+                ranked = self.ranked.assign(is_new_item=1, selected_for_draft=selected)
+                features = self.features.assign(source_collab=1, is_new_item=1, feat_u2s_collab_score=0.36)
+                item = self.explainer.format_cart_output(ranked, features, self.catalog)[block][0]
+                self.assertEqual(item["reason_tag"], "collab")
+                self.assertIn("покупают вместе", str(item["reason_text"]))
+                self.assertIn("84%", str(item["reason_text"]))
+
+    def test_collab_respects_personal_signals_and_legacy_cold_start(self) -> None:
+        """Явные действия и привычки приоритетны, старый флаг U2 не доказывает связь."""
+        features = self.features.assign(source_collab=1)
+        for signals, expected in (
+            (features.assign(source_search=1), "search"),
+            (features.assign(feat_u2s_search_hits=1), "search"),
+            (features.assign(feat_u2s_favorite_count=1), "favorite"),
+            (features.assign(feat_u2s_click_count=1), "click"),
+            (features.assign(feat_u2s_view_count=2), "view"),
+            (features.assign(source_habit=1), "habit"),
+            (features.assign(feat_u2s_last_cart=1), "habit"),
+            (features.assign(source_habit=1, feat_cycle_maturity=1.0), "cycle"),
+            (features.assign(source_cold=1), "popular"),
+        ):
+            with self.subTest(expected=expected, columns=signals.columns):
+                result = self.explainer.format_cart_output(self.ranked, signals, self.catalog)
+                self.assertEqual(result["draft"][0]["reason_tag"], expected)
+
     def test_explains_explicit_interest_signals_in_both_blocks(self) -> None:
         """Причины для карточек обоих блоков учитывают приоритет явного действия."""
         for favorite, search, click, view, expected, fragment in (
