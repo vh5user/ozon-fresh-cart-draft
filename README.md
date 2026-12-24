@@ -43,42 +43,47 @@
 
 ```mermaid
 flowchart LR
-    subgraph DATA["Данные (data/)"]
-        RAW[("Логи событий<br/>и справочник SKU")]
-        PRESETS[("personas_presets.json<br/>Реальные профили")]
+    subgraph DATA["Данные"]
+        RAW["Логи событий и справочник SKU"]
+        PRESETS["personas_presets.json<br>Реальные профили"]
     end
 
-    subgraph OFFLINE["Офлайн-конвейер (ML & Validation)"]
-        U1["U1 · data_and_personas.py<br/>Очистка · Сессии 60 мин<br/>Семантика · Item-to-Item"]
-        U2["U2 · feature_store.py<br/>Habit · Search · Collab · Cold<br/>Циклы · Совместимость"]
-        U4["U4 · modeling_and_eval.py<br/>8 этапов GBDT · Калибровка<br/>Когортные пороги · Метрики"]
-        PKL[("cart_ranker.pkl")]
+    subgraph OFFLINE["Офлайн-конвейер"]
+        U1["U1 data_and_personas.py<br>Очистка, сессии 60 мин<br>семантика и Item-to-Item"]
+        U2["U2 feature_store.py<br>Habit, Search, Collab, Cold<br>циклы и совместимость"]
+        U4["U4 modeling_and_eval.py<br>8 этапов GBDT, калибровка<br>когорты и метрики"]
+        PKL["cart_ranker.pkl"]
     end
 
-    subgraph ONLINE["Онлайн-стенд (http://127.0.0.1:8000)"]
-        API["U3 · backend/api.py<br/>FastAPI REST API<br/>Сессии и +N дней"]
-        EXP["U3 · src/explainer.py<br/>Пост-процессинг<br/>и объяснения"]
-        UI["U5 · frontend/<br/>HTML · CSS · JS<br/>Пресеты и иконки"]
+    subgraph ONLINE["Онлайн-стенд localhost 8000"]
+        API["U3 backend/api.py<br>FastAPI REST API<br>сессии и сдвиг дней"]
+        EXP["U3 src/explainer.py<br>Пост-процессинг<br>и объяснения"]
+        UI["U5 frontend<br>HTML, CSS, JS<br>пресеты и иконки"]
     end
 
     RAW --> U1
-    U1 -->|"parquet-витрины"| U2
+    U1 -->|parquet| U2
     U1 --> PRESETS
-    U2 -->|"features_df"| U4
+    U2 -->|features_df| U4
     U4 --> PKL
     PRESETS --> API
     PKL --> API
-    U2 -.->|"build_online_features"| API
+    U2 -. online .-> API
     API --> EXP
-    EXP -->|"draft / explore JSON"| UI
-    UI -->|"покупка / +N дней / поиск"| API
+    EXP -->|JSON| UI
+    UI -->|Запросы| API
 
-    style U1 fill:#F6F8FA,stroke:#2B4C7E,stroke-width:2px,color:#1F2328
-    style U2 fill:#F6F8FA,stroke:#2B4C7E,stroke-width:2px,color:#1F2328
-    style U4 fill:#EEF6F1,stroke:#4A7C59,stroke-width:2.5px,color:#1F2328
-    style API fill:#F6F8FA,stroke:#52525B,stroke-width:2px,color:#1F2328
-    style EXP fill:#F6F8FA,stroke:#52525B,stroke-width:2px,color:#1F2328
-    style UI fill:#FAF3F0,stroke:#B85D43,stroke-width:2px,color:#1F2328
+    classDef data fill:#E5E7EB,stroke:#52525B,stroke-width:1.5px,color:#1F2328
+    classDef ml fill:#2B4C7E,stroke:#1D3557,stroke-width:2px,color:#FFFFFF
+    classDef core fill:#4A7C59,stroke:#355940,stroke-width:2px,color:#FFFFFF
+    classDef srv fill:#52525B,stroke:#3F3F46,stroke-width:2px,color:#FFFFFF
+    classDef ui fill:#B85D43,stroke:#934832,stroke-width:2px,color:#FFFFFF
+
+    class RAW,PRESETS,PKL data
+    class U1,U2 ml
+    class U4 core
+    class API,EXP srv
+    class UI ui
 ```
 
 <details>
