@@ -180,7 +180,7 @@ ozon-fresh-cart-draft/
 | **Cart Recall** | $\frac{\lvert D \cap A \rvert}{\lvert A \rvert}$ | Доля фактической корзины визита, закрытая черновиком |
 | **User Coverage** | $\mathbb{P}(\lvert D \rvert > 0)$ | Доля пользовательских сессий с непустым черновиком |
 | **Net Saved Actions** | $3 \cdot \lvert D \cap A \rvert - 1 \cdot \lvert D \setminus A \rvert$ | Чистая экономия действий пользователя (поиск: 3, удаление: 1) |
-| **Substitute Dup Rate** | $\frac{\lvert D_{\text{sem\_dup}} \rvert}{\lvert D \rvert}$ | Доля избыточных субститутов одной семантической группы |
+| **Substitute Dup Rate** | $\frac{\lvert D_{\text{dup}} \rvert}{\lvert D \rvert}$ | Доля избыточных субститутов одной семантической группы |
 | **Exploration Hit Rate** | $\frac{\lvert D_{\text{new}} \cap A \rvert}{\lvert D_{\text{new}} \rvert}$ | Изолированная точность предсказания новых товаров |
 
 ---
@@ -194,7 +194,7 @@ ozon-fresh-cart-draft/
 # 1. Создание виртуального окружения и установка зависимостей
 python3 -m venv .venv
 source .venv/bin/activate          # Linux / macOS
-# .venv\Scriptsctivate           # Windows
+# .venv\Scripts\activate           # Windows
 pip install -r requirements.txt
 
 # 2. Запуск всех модульных и интеграционных тестов
