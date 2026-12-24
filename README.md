@@ -169,14 +169,14 @@ ozon-fresh-cart-draft/
 
 | Метрика | Формула | Продуктовый смысл |
 | :--- | :---: | :--- |
-| **Acceptance Rate** | $rac{\lvert D \cap A vert}{\lvert D vert}$ | Доля востребованных позиций в предложенном черновике |
-| **Rejection Rate** | $1 - 	ext{Acceptance Rate}$ | Доля лишних предложений, требующих ручного удаления |
-| **Utility Size** | $\lvert D \cap A vert$ | Среднее число угаданных позиций за один визит |
-| **Cart Recall** | $rac{\lvert D \cap A vert}{\lvert A vert}$ | Доля фактической корзины визита, закрытая черновиком |
-| **User Coverage** | $\mathbb{P}(\lvert D vert > 0)$ | Доля пользовательских сессий с непустым черновиком |
-| **Net Saved Actions** | $3 \cdot \lvert D \cap A vert - 1 \cdot \lvert D \setminus A vert$ | Чистая экономия действий пользователя (поиск: 3, удаление: 1) |
-| **Substitute Dup Rate** | $rac{\lvert D_{	ext{sem\_dup}} vert}{\lvert D vert}$ | Доля избыточных субститутов одной семантической группы |
-| **Exploration Hit Rate** | $rac{\lvert D_{	ext{new}} \cap A vert}{\lvert D_{	ext{new}} vert}$ | Изолированная точность предсказания новых товаров |
+| **Acceptance Rate** | $\frac{\lvert D \cap A \rvert}{\lvert D \rvert}$ | Доля востребованных позиций в предложенном черновике |
+| **Rejection Rate** | $1 - \text{Acceptance Rate}$ | Доля лишних предложений, требующих ручного удаления |
+| **Utility Size** | $\lvert D \cap A \rvert$ | Среднее число угаданных позиций за один визит |
+| **Cart Recall** | $\frac{\lvert D \cap A \rvert}{\lvert A \rvert}$ | Доля фактической корзины визита, закрытая черновиком |
+| **User Coverage** | $\mathbb{P}(\lvert D \rvert > 0)$ | Доля пользовательских сессий с непустым черновиком |
+| **Net Saved Actions** | $3 \cdot \lvert D \cap A \rvert - 1 \cdot \lvert D \setminus A \rvert$ | Чистая экономия действий пользователя (поиск: 3, удаление: 1) |
+| **Substitute Dup Rate** | $\frac{\lvert D_{\text{sem\_dup}} \rvert}{\lvert D \rvert}$ | Доля избыточных субститутов одной семантической группы |
+| **Exploration Hit Rate** | $\frac{\lvert D_{\text{new}} \cap A \rvert}{\lvert D_{\text{new}} \rvert}$ | Изолированная точность предсказания новых товаров |
 
 ---
 

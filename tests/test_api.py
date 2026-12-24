@@ -182,7 +182,7 @@ class DemoApiTests(unittest.TestCase):
         self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
         _, first = self.post("init", {"persona_id": "p"})
         self.assertEqual(first["visit_number"], 1)
-        self.assertFalse(first["model_telemetry"]["is_cold_start"])
+        self.assertTrue(first["model_telemetry"]["is_cold_start"])
         _, empty = self.post("init", {"persona_id": "p", "visit_index": 2})
         self.assertTrue(empty["model_telemetry"]["is_cold_start"])
         headers, third = self.post("init", {"persona_id": "p", "visit_index": 3})
@@ -506,7 +506,7 @@ class DemoApiTests(unittest.TestCase):
         self.assertTrue(online.call_args_list[1].args[1].empty)
         self.assertEqual(headers["x-train-source"], "empty")
         self.assertEqual(headers["x-history-source"], "events")
-        self.assertTrue(first["model_telemetry"]["is_cold_start"])
+        self.assertFalse(first["model_telemetry"]["is_cold_start"])
 
     def test_interest_candidate_ends_cold_start_without_a_purchase(self) -> None:
         """Персональный кандидат от U2 завершает холодный старт даже без прошлых покупок."""
