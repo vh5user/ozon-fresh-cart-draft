@@ -34,8 +34,14 @@ _REASON_TEXT = {
     "view": "Вы уже смотрели этот товар.",
     "cycle": "Похоже, пора пополнить запас.",
     "habit": "Товар из вашей истории.",
+    "collab": "Этот товар покупают вместе с продуктами из ваших прошлых заказов.",
     "popular": "Этот товар часто добавляют в корзину.",
 }
+
+
+def collaborative_candidates(features: pd.DataFrame) -> pd.Series:
+    """Исключает товары холодного старта, которым старый U2 ставит оба флага."""
+    return features["source_collab"].eq(1) & features["source_cold"].eq(0)
 
 
 def _validate_predictions(predictions: pd.DataFrame) -> None:
@@ -138,6 +144,8 @@ def _reason_tag(row: dict[Hashable, Any], has_popularity: bool) -> str:
         return "habit"
     if views >= 2:
         return "view"
+    if _signal(row["is_collab"]) == 1:
+        return "collab"
     if has_popularity and _signal(row["source_cold"]) == 1:
         return "popular"
     return "model_score"
@@ -188,7 +196,9 @@ class CartExplainer:
         optional_signals = [name for name in _OPTIONAL_FEATURES if name in features_df]
         features = features_df[
             [*_CANDIDATE_KEY, "is_new_item", "source_search", "source_habit", "source_cold", *optional_signals]
-        ].rename(columns={"is_new_item": "is_new_item_feature"}).reset_index(drop=True)
+        ].rename(columns={"is_new_item": "is_new_item_feature"})
+        features["is_collab"] = collaborative_candidates(features_df)
+        features = features.reset_index(drop=True)
         metadata = ["sku", *_METADATA]
         if "semantic_signature" in sku_catalog_df:
             metadata.append("semantic_signature")
