@@ -1,5 +1,6 @@
 """
-Модуль ранжирования кандидатов, разрешения субститутов, Exploration, Item-to-Item и офлайн-валидации.
+Модуль ранжирования кандидатов, разрешения субститутов, Exploration, Item-to-Item,
+изотонической калибровки вероятностей, когортной адаптации порогов и офлайн-валидации.
 Зона ответственности: U4 (п. 3.3 и п. 4 ARCHITECTURE.md).
 """
 
@@ -11,9 +12,12 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from sklearn.calibration import calibration_curve
 from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.isotonic import IsotonicRegression
+from sklearn.metrics import brier_score_loss
 
-from src.contracts import FEATURE_PREFIXES, validate_contract
+from src.contracts import FEATURE_PREFIXES, generate_synthetic_benchmark, validate_contract
 
 _BASE_CYCLE_FEATURES: tuple[str, ...] = (
     "feat_u2s_last_cart",
@@ -34,16 +38,26 @@ _EXPLORATION_ONLY_FEATURES: tuple[str, ...] = (
 )
 
 
+def assign_user_cohort(history_visits: pd.Series) -> pd.Series:
+    """Разбивает пользователей на когорты активности: Cold (0-1), Warm (2-5), Heavy (6+)."""
+    v = pd.to_numeric(history_visits, errors="coerce").fillna(0)
+    return pd.Series(
+        np.where(v <= 1, "Cold (0–1)", np.where(v <= 5, "Warm (2–5)", "Heavy (6+)")),
+        index=history_visits.index,
+    )
+
+
 class CartRanker:
     """
-    Реализует этапы 1-7 алгоритма формирования черновика корзины (включая Item-to-Item):
+    Полная 8-этапная эволюция алгоритма формирования черновика корзины:
       1. last_cart (fixed_k=6)
       2. time_decay (fixed_k=6)
       3. ml_boosting (fixed_k=6, циклы потребления)
       4. ml_boosting (dynamic_utility)
       5. + индивидуальный фильтр субститутов
-      6. + Exploration (сигналы просмотров и поиска)
+      6. + Exploration (просмотры и поиск без покупки)
       7. + коллаборативный признак Item-to-Item (feat_u2s_collab_score)
+      8. + изотоническая калибровка вероятностей и когортная адаптация порогов (Cold / Warm / Heavy)
     """
 
     def __init__(
@@ -59,6 +73,8 @@ class CartRanker:
         substitute_cooc_threshold: float = 0.15,
         include_exploration: bool = False,
         include_collab: bool = False,
+        use_calibration: bool = False,
+        use_cohort_thresholds: bool = False,
         min_k: int = 1,
         max_k: int = 12,
         random_state: int = 42,
@@ -74,12 +90,15 @@ class CartRanker:
         self.substitute_cooc_threshold = substitute_cooc_threshold
         self.include_exploration = include_exploration
         self.include_collab = include_collab
+        self.use_calibration = use_calibration
+        self.use_cohort_thresholds = use_cohort_thresholds
         self.min_k = min_k
         self.max_k = max_k
         self.random_state = random_state
 
         self.feature_cols_: list[str] = []
         self.model_: Any = None
+        self.calibrator_: IsotonicRegression | None = None
         self.is_fitted_: bool = False
 
     def _select_feature_cols(self, df: pd.DataFrame) -> list[str]:
@@ -115,6 +134,7 @@ class CartRanker:
             validate_contract(val_features_df, "features_df", require_features=False)
 
         self.feature_cols_ = self._select_feature_cols(train_features_df)
+        self.calibrator_ = None
 
         if self.model_type == "ml_boosting":
             if "target" not in train_features_df.columns:
@@ -122,8 +142,20 @@ class CartRanker:
             if not self.feature_cols_:
                 raise ValueError("Отсутствуют признаки feat_* для обучения.")
 
-            x_train = self._build_feature_matrix(train_features_df)
-            y_train = train_features_df["target"].to_numpy(dtype=np.int32)
+            fit_df = train_features_df
+            cal_df = val_features_df
+            # Если включена калибровка, но val_features_df не передан, выделяем внутренний 20% срез по сессиям
+            if self.use_calibration and cal_df is None:
+                uniq_sessions = np.array(sorted(train_features_df["session_id"].astype(str).unique()))
+                if len(uniq_sessions) >= 10:
+                    cut = int(len(uniq_sessions) * 0.8)
+                    val_ids = set(uniq_sessions[cut:])
+                    mask_val = train_features_df["session_id"].astype(str).isin(val_ids)
+                    fit_df = train_features_df.loc[~mask_val]
+                    cal_df = train_features_df.loc[mask_val]
+
+            x_train = self._build_feature_matrix(fit_df)
+            y_train = fit_df["target"].to_numpy(dtype=np.int32)
             self.model_ = HistGradientBoostingClassifier(
                 max_iter=140,
                 learning_rate=0.06,
@@ -132,11 +164,21 @@ class CartRanker:
                 random_state=self.random_state,
             )
             self.model_.fit(x_train, y_train)
+            self.is_fitted_ = True
 
-        self.is_fitted_ = True
+            if self.use_calibration and cal_df is not None and "target" in cal_df.columns and len(cal_df) >= 20:
+                raw_val = self._predict_raw_scores(cal_df, apply_calibrator=False)
+                y_val = cal_df["target"].to_numpy(dtype=np.int32)
+                if len(np.unique(y_val)) == 2:
+                    iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
+                    iso.fit(raw_val, y_val)
+                    self.calibrator_ = iso
+        else:
+            self.is_fitted_ = True
+
         return self
 
-    def _predict_raw_scores(self, df: pd.DataFrame) -> np.ndarray:
+    def _predict_raw_scores(self, df: pd.DataFrame, apply_calibrator: bool = True) -> np.ndarray:
         if self.model_type == "last_cart":
             if "feat_u2s_last_cart" in df.columns:
                 base = df["feat_u2s_last_cart"].fillna(0).to_numpy(dtype=np.float32)
@@ -155,6 +197,9 @@ class CartRanker:
             if not self.is_fitted_ or self.model_ is None:
                 raise RuntimeError("Модель не обучена. Сначала вызовите fit().")
             probs = self.model_.predict_proba(self._build_feature_matrix(df))[:, 1]
+            if apply_calibrator and self.calibrator_ is not None:
+                probs = self.calibrator_.predict(probs)
+
             is_new = df["is_new_item"].to_numpy() == 1 if "is_new_item" in df.columns else np.zeros(len(df), dtype=bool)
             if not self.include_exploration and not self.include_collab:
                 probs = np.where(is_new, probs * 0.20, probs)
@@ -179,10 +224,10 @@ class CartRanker:
             low_cooc = pd.Series(True, index=df.index)
         return dup_in_sem & low_cooc
 
-    def predict_and_size(self, features_df: pd.DataFrame) -> pd.DataFrame:
+    def predict_and_size(self, features_df: pd.DataFrame, apply_calibrator: bool = True) -> pd.DataFrame:
         validate_contract(features_df, "features_df", require_features=False)
         df = features_df.copy()
-        df["pred_prob"] = self._predict_raw_scores(df)
+        df["pred_prob"] = self._predict_raw_scores(df, apply_calibrator=apply_calibrator)
         df = df.sort_values(["session_id", "pred_prob", "sku"], ascending=[True, False, True]).reset_index(drop=True)
 
         if self.resolve_substitutes:
@@ -197,16 +242,22 @@ class CartRanker:
         elif self.sizing_strategy == "threshold":
             selected = (df["pred_prob"] >= self.prob_threshold) & (df["rank"] <= self.max_k)
         elif self.sizing_strategy == "dynamic_utility":
-            user_cap = (
-                np.clip(np.round(df["feat_user_avg_cart_size"].fillna(self.fixed_k) * 1.15), self.min_k, self.max_k)
-                if "feat_user_avg_cart_size" in df.columns
-                else self.max_k
-            )
+            avg_sz = df["feat_user_avg_cart_size"].fillna(self.fixed_k) if "feat_user_avg_cart_size" in df.columns else pd.Series(self.fixed_k, index=df.index)
+            if self.use_cohort_thresholds and "feat_user_history_visits" in df.columns:
+                visits = df["feat_user_history_visits"].fillna(0).to_numpy()
+                habit_thr = np.where(visits <= 1, 0.40, np.where(visits <= 5, 0.34, 0.30))
+                cap_mult = np.where(visits <= 1, 1.0, np.where(visits <= 5, 1.15, 1.30))
+                user_cap = np.clip(np.round(avg_sz.to_numpy() * cap_mult), self.min_k, self.max_k)
+                user_cap = np.where(visits <= 1, np.minimum(user_cap, 3), user_cap)
+            else:
+                habit_thr = self.utility_threshold
+                user_cap = np.clip(np.round(avg_sz.to_numpy() * 1.15), self.min_k, self.max_k)
+
             is_new = df["is_new_item"] == 1
             is_collab = (df["source_collab"] == 1) & (df["source_search"] == 0) if ("source_collab" in df.columns and "source_search" in df.columns) else pd.Series(False, index=df.index)
             new_thr = np.where(is_collab, self.collab_draft_threshold if self.include_collab else 0.99, self.exploration_draft_threshold if self.include_exploration else 0.99)
-            eff_thr = np.where(is_new, new_thr, self.utility_threshold)
-            selected = ((df["pred_prob"] >= eff_thr) & (df["rank"] <= user_cap)) | ((df["rank"] <= self.min_k) & (df["pred_prob"] >= 0.20))
+            eff_thr = np.where(is_new, new_thr, habit_thr)
+            selected = ((df["pred_prob"] >= eff_thr) & (df["rank"] <= user_cap)) | ((df["rank"] <= self.min_k) & (df["pred_prob"] >= 0.25))
         else:
             raise ValueError(f"Неизвестная стратегия размера: '{self.sizing_strategy}'.")
 
@@ -235,7 +286,7 @@ def evaluate_predictions(
     actual_targets_df: pd.DataFrame,
     features_df: pd.DataFrame | None = None,
 ) -> dict[str, float]:
-    """Векторизованный расчёт продуктовых метрик черновика корзины."""
+    """Векторизованный расчёт продуктовых метрик качества черновика корзины."""
     validate_contract(predictions_df, "ranked_predictions_df")
     validate_contract(actual_targets_df, "session_targets")
 
@@ -291,3 +342,67 @@ def evaluate_predictions(
         "substitute_dup_rate": round(sub_dup_rate, 4),
         "exploration_hit_rate": round(exp_hit, 4),
     }
+
+
+def evaluate_by_cohort(
+    predictions_df: pd.DataFrame,
+    actual_targets_df: pd.DataFrame,
+    features_df: pd.DataFrame,
+) -> pd.DataFrame:
+    """Рассчитывает ключевые метрики в разрезе когорт Cold / Warm / Heavy."""
+    if "feat_user_history_visits" not in features_df.columns:
+        return pd.DataFrame()
+    sess_visits = features_df[["session_id", "user_client_id", "feat_user_history_visits"]].drop_duplicates(["session_id", "user_client_id"]).copy()
+    sess_visits["cohort"] = assign_user_cohort(sess_visits["feat_user_history_visits"])
+    rows = []
+    for cohort_name in ["Cold (0–1)", "Warm (2–5)", "Heavy (6+)"]:
+        c_keys = sess_visits[sess_visits["cohort"] == cohort_name][["session_id", "user_client_id"]]
+        if len(c_keys) == 0:
+            continue
+        p_sub = predictions_df.merge(c_keys, on=["session_id", "user_client_id"], how="inner")
+        t_sub = actual_targets_df.merge(c_keys, on=["session_id", "user_client_id"], how="inner")
+        f_sub = features_df.merge(c_keys, on=["session_id", "user_client_id"], how="inner")
+        m = evaluate_predictions(p_sub, t_sub, f_sub)
+        rows.append({"cohort": cohort_name, "sessions": int(len(c_keys)), **m})
+    return pd.DataFrame(rows)
+
+
+def compute_calibration_stats(
+    predictions_df: pd.DataFrame,
+    features_df: pd.DataFrame,
+    n_bins: int = 8,
+) -> dict[str, Any]:
+    """Вычисляет Brier Score и точки кривой калибровки по выровненным парам (session_id, user_client_id, sku)."""
+    joined = predictions_df[["session_id", "user_client_id", "sku", "pred_prob"]].merge(
+        features_df[["session_id", "user_client_id", "sku", "target"]],
+        on=["session_id", "user_client_id", "sku"],
+        how="inner",
+    )
+    y_true = joined["target"].to_numpy(dtype=np.int32)
+    y_prob = np.clip(joined["pred_prob"].to_numpy(dtype=np.float64), 0.0, 1.0)
+    brier = float(brier_score_loss(y_true, y_prob))
+    prob_true, prob_pred = calibration_curve(y_true, y_prob, n_bins=n_bins, strategy="uniform")
+    return {
+        "brier": round(brier, 5),
+        "prob_true": prob_true.tolist(),
+        "prob_pred": prob_pred.tolist(),
+    }
+
+
+if __name__ == "__main__":
+    train_df, test_df, test_targets = generate_synthetic_benchmark()
+    uniq_s = sorted(train_df["session_id"].unique())
+    cut = int(len(uniq_s) * 0.75)
+    tr_split = train_df[train_df["session_id"].isin(set(uniq_s[:cut]))]
+    va_split = train_df[train_df["session_id"].isin(set(uniq_s[cut:]))]
+    ranker = CartRanker(
+        model_type="ml_boosting",
+        sizing_strategy="dynamic_utility",
+        resolve_substitutes=True,
+        include_exploration=True,
+        include_collab=True,
+        use_calibration=True,
+        use_cohort_thresholds=True,
+    ).fit(tr_split, va_split)
+    preds = ranker.predict_and_size(test_df)
+    print("Этап 8 (Финальный):", evaluate_predictions(preds, test_targets, test_df))
