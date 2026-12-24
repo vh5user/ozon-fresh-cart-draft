@@ -56,4 +56,41 @@ class IntervalTests(unittest.TestCase):
         self.assertGreater(out.loc[3,'feat_u2s_collab_score'],0)
         self.assertEqual(out.loc[1,'feat_u2s_category_cooccurrence'],0)
 
+    def test_future_history_does_not_change_any_feature(self):
+        catalog=pd.DataFrame({'sku':[1,2], 'sku_name':['молоко','хлеб'], 'category':['еда','еда']})
+        events=pd.DataFrame([('u','s',1,'2026-01-01','add',1)],columns=['user_client_id','session_id','sku','timestamp','action_type','is_cart_add']).assign(action_family='cart',search_query='')
+        fs=FeatureStore().fit(events,catalog)
+        future=pd.DataFrame([('u','future',2,'2026-02-01','view',0)],columns=['user_client_id','session_id','sku','timestamp','action_type','is_cart_add']).assign(action_family='view',search_query='')
+        sessions=pd.DataFrame([{'session_id':'t','user_client_id':'u','session_start_ts':'2026-02-01'}])
+        one=fs.build_offline_dataset(sessions,events,catalog,top_k=10)
+        two=fs.build_offline_dataset(sessions,pd.concat([events,future],ignore_index=True),catalog,top_k=10)
+        pd.testing.assert_frame_equal(one,two)
+
+    def test_interest_and_search(self):
+        catalog = pd.DataFrame({'sku':[1,2], 'sku_name':['Молоко свежее','Хлеб ржаной'], 'category':['dairy','bread']})
+        train = pd.DataFrame([('a','s1',1,'2026-01-01','add',None,1)], columns=['user_client_id','session_id','sku','timestamp','action_type','search_query','is_cart_add']).assign(action_family='cart')
+        history = pd.concat([train, pd.DataFrame([
+            ('a','s2',1,'2026-01-02','view','',0),
+            ('a','s3',pd.NA,'2026-01-03','search','хлеб',0),
+            ('a','future',2,'2026-02-01','view',None,0),
+        ], columns=['user_client_id','session_id','sku','timestamp','action_type','search_query','is_cart_add']).assign(action_family='view')], ignore_index=True)
+        fs = FeatureStore().fit(train,catalog)
+        sessions = pd.DataFrame([{'session_id':'t','user_client_id':'a','session_start_ts':'2026-01-10'}])
+        out = fs.build_offline_dataset(sessions,history,catalog,top_k=10).set_index('sku')
+        self.assertEqual((out.loc[1,'source_habit'],out.loc[1,'source_search'],out.loc[1,'feat_u2s_view_count']), (1,1,1))
+        self.assertEqual((out.loc[2,'source_habit'],out.loc[2,'source_search'],out.loc[2,'feat_u2s_search_hits']), (0,1,1))
+        self.assertEqual(out.loc[2,'feat_u2s_view_count'],0)
+        online = fs.build_online_features(history,pd.Timestamp('2026-01-10'),catalog,top_k=10).set_index('sku')
+        self.assertEqual(online.loc[2,'feat_u2s_search_hits'],out.loc[2,'feat_u2s_search_hits'])
+
+    def test_multiword_search_with_nullable_large_skus(self):
+        big = 9007199254740993
+        catalog = pd.DataFrame({'sku':pd.Series([big,big+2],dtype='int64'), 'sku_name':['клубника лесная','хлеб ржаной'], 'category':['ягоды','хлеб']})
+        events = pd.DataFrame({'user_client_id':['u','u'],'session_id':['s1','s2'],'timestamp':['2026-01-01','2026-01-02'],'sku':pd.Series([big,pd.NA],dtype='Int64'),'is_cart_add':[1,0],'action_type':['to_cart','search'],'action_family':['cart','search'],'search_query':[pd.NA,'хлеб ржаной']})
+        fs = FeatureStore().fit(events.iloc[:1],catalog)
+        out = fs.build_online_features(events,pd.Timestamp('2026-01-10'),catalog).set_index('sku')
+        self.assertIn(big, out.index)
+        self.assertEqual(out.loc[big+2,'source_search'],1)
+        self.assertEqual(out.loc[big+2,'feat_u2s_search_hits'],1)
+
 if __name__ == "__main__": unittest.main()
