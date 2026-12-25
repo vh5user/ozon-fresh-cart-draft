@@ -212,7 +212,6 @@ def generate_synthetic_benchmark(
                     search_hits = 0
                     days_since_view = float(rng.integers(3, 15))
                     source_habit, source_search, source_cold = 1, 0, 0
-                    collab_score = float(np.clip(rng.uniform(0.05, 0.35), 0.0, 1.0))
 
                     if maturity < 0.45:
                         cycle_mult = 0.10
@@ -238,16 +237,14 @@ def generate_synthetic_benchmark(
                         search_hits = int(rng.integers(1, 3))
                         days_since_view = float(rng.integers(1, 3))
                         source_habit, source_search, source_cold = 0, 1, 0
-                        collab_score = float(rng.uniform(0.10, 0.35))
                         true_prob = 0.74
                     elif c_idx in (first_new_idx + 1, first_new_idx + 2) and not is_cold_user:
                         view_cnt = int(rng.integers(2, 4))
                         search_hits = 0
                         days_since_view = float(rng.integers(3, 7))
                         source_habit, source_search, source_cold = 0, 1, 0
-                        collab_score = float(rng.uniform(0.02, 0.18))
                         true_prob = 0.15
-                    elif c_idx == first_new_idx + 3 and rng.random() < 0.70:
+                    elif c_idx == first_new_idx + 3 and rng.random() < 0.70 and not is_cold_user:
                         # Сильный Item-to-Item сигнал без просмотров (Этап 7!)
                         view_cnt = 0
                         search_hits = 0
@@ -260,14 +257,16 @@ def generate_synthetic_benchmark(
                         # Хиты холодного старта для новых пользователей без истории
                         view_cnt, search_hits, days_since_view = 0, 0, 30.0
                         source_habit, source_search, source_cold = 0, 0, 1
-                        collab_score = float(rng.uniform(0.0, 0.12))
                         true_prob = 0.42
                     else:
                         view_cnt, search_hits, days_since_view = 0, 0, 30.0
                         source_habit, source_search, source_cold = 0, 0, 1
-                        collab_score = float(rng.uniform(0.0, 0.22))
                         true_prob = 0.04
 
+                # Пропускаем прежний шум связи, сохраняя порядок случайных чисел.
+                # При холодном старте из-за новой вероятности покупки часть меток меняется.
+                if not source_collab and (is_new or c_idx >= 4):
+                    rng.random()
                 sku_pop = float(rng.uniform(0.05, 0.55)) if not (is_cold_user and c_idx < 3) else float(rng.uniform(0.68, 0.95))
                 raw_score = float(
                     np.clip(

@@ -17,6 +17,7 @@ from src.contracts import validate_contract
 ACTIONS = {"click", "favorite", "search", "to_cart", "view"}
 EVENT_COLUMNS = ["user_client_id", "timestamp", "action_family", "action_type", "search_query", "sku", "is_cart_add"]
 KEYS = ["session_id", "user_client_id"]
+SESSION_GAP_MINUTES = 60
 
 
 def _normalized_text(value: object) -> str:
@@ -162,19 +163,30 @@ def load_catalog(raw_data_dir: str | Path) -> pd.DataFrame:
     return enrich_catalog(catalog)
 
 
-def sessionize_events(events_df: pd.DataFrame, gap_minutes: float = 60) -> pd.DataFrame:
+def sessionize_events(events_df: pd.DataFrame, gap_minutes: float = SESSION_GAP_MINUTES) -> pd.DataFrame:
     """Размечает визиты по паузе строго больше порога; ID уникальны внутри прогона."""
     if not np.isfinite(gap_minutes) or gap_minutes <= 0:
         raise ValueError("Порог сессии должен быть положительным конечным числом.")
     events = events_df.sort_values(["user_client_id", "timestamp"], kind="stable", ignore_index=True).copy()
     gap = events.groupby("user_client_id", sort=False)["timestamp"].diff()
     events["session_id"] = (gap.isna() | gap.gt(pd.Timedelta(minutes=gap_minutes))).cumsum().astype("int64")
+    # Сохраняем нестандартный таймаут и при выгрузке в Parquet.
+    if gap_minutes != SESSION_GAP_MINUTES or "session_gap_minutes" in events:
+        events["session_gap_minutes"] = gap_minutes
     return events
+
+
+def visit_deadlines(events: pd.DataFrame, timestamps: pd.Series) -> pd.Series:
+    """Момент таймаута для каждой строки. Визит завершен строго после него."""
+    last = timestamps.groupby([events[key] for key in KEYS], observed=True, sort=False).transform("max")
+    if "session_gap_minutes" in events:
+        return last + pd.to_timedelta(events["session_gap_minutes"].fillna(SESSION_GAP_MINUTES), unit="m")
+    return last + pd.Timedelta(minutes=SESSION_GAP_MINUTES)
 
 
 def build_tables(
     events: pd.DataFrame, catalog: pd.DataFrame, *, val_start: str, test_start: str,
-    observation_start: pd.Timestamp, observation_end: pd.Timestamp, gap_minutes: float = 60,
+    observation_start: pd.Timestamp, observation_end: pd.Timestamp, gap_minutes: float = SESSION_GAP_MINUTES,
 ) -> dict[str, pd.DataFrame]:
     """Делит целые визиты по времени, исключая неопределенные визиты у границ.
 
@@ -281,36 +293,45 @@ def build_item_to_item(train_targets: pd.DataFrame, catalog: pd.DataFrame,
     rows = rows.loc[rows["sku"].isin(catalog["sku"]), [*KEYS, "sku"]]
     rows = rows.drop_duplicates()
     skus, sku_ids = np.unique(rows["sku"].to_numpy(dtype="int64"), return_inverse=True)
-    visits = rows.groupby(KEYS, sort=False).ngroup().to_numpy(dtype="int64")
+    visits = rows.groupby(KEYS, sort=False, observed=True).ngroup().to_numpy(dtype="int64")
     incidence = csr_matrix((np.ones(len(rows), dtype="int64"), (visits, sku_ids)),
                            shape=(rows[KEYS].drop_duplicates().shape[0], len(skus)))
-    counts = (incidence.T @ incidence).tocoo()
-    frequency = np.asarray(incidence.sum(axis=0)).ravel()
-    keep = (counts.row < counts.col) & (counts.data >= min_support)
-    a, b, support = counts.row[keep], counts.col[keep], counts.data[keep]
+    # Отбрасываем редкие пары в каждом блоке, не храним все совпадения сразу.
+    by_sku = incidence.T.tocsr()
+    frequency = np.diff(by_sku.indptr).astype("int64")
+    blocks = []
+    for start in range(0, len(skus), 256):
+        counts = (by_sku[start:start + 256] @ incidence).tocoo()
+        left = counts.row + start
+        keep = (left < counts.col) & (counts.data >= min_support)
+        if keep.any():
+            blocks.append((left[keep], counts.col[keep], counts.data[keep]))
+    if blocks:
+        a, b, support = (np.concatenate(parts) for parts in zip(*blocks))
+    else:
+        a = b = support = np.array([], dtype="int64")
     cosine = support / np.sqrt(frequency[a].astype(float) * frequency[b])
     return pd.DataFrame({"sku_a": skus[a], "sku_b": skus[b], "support": support,
                          "visits_a": frequency[a], "visits_b": frequency[b],
                          "cosine": cosine}).sort_values(["sku_a", "sku_b"], ignore_index=True)
 
 
-def item_to_item_index(edges: pd.DataFrame, top_k: int = 15) -> dict[int, list[tuple[int, float]]]:
-    """Преобразует ребра (в том числе из item_to_item.parquet) в индекс U2.
-
-    Формат sku -> [(neighbor_sku, cosine), ...], симметричные связи до отсечения
-    top_k, одинаковые оценки разрешаются по возрастанию SKU.
-    """
-    if type(top_k) is not int or top_k < 1:
-        raise ValueError("top_k должен быть положительным целым.")
+def item_neighbor_table(edges: pd.DataFrame) -> pd.DataFrame:
+    """Соседи каждого SKU в порядке убывания связи. При равной связи первым идет меньший SKU."""
     pairs = edges[["sku_a", "sku_b", "cosine"]]
     reverse = pairs.rename(columns={"sku_a": "sku_b", "sku_b": "sku_a"})
-    neighbors = pd.concat([pairs, reverse]).sort_values(
-        ["sku_a", "cosine", "sku_b"], ascending=[True, False, True])
-    neighbors = neighbors.groupby("sku_a", sort=False).head(top_k)
-    result = {}
-    for sku, group in neighbors.groupby("sku_a", sort=False):
-        result[int(sku)] = [(int(b), float(score)) for b, score in
-                            group[["sku_b", "cosine"]].itertuples(index=False, name=None)]
+    return pd.concat([pairs, reverse]).sort_values(
+        ["sku_a", "cosine", "sku_b"], ascending=[True, False, True], ignore_index=True)
+
+
+def item_to_item_index(edges: pd.DataFrame, top_k: int = 15) -> dict[int, list[tuple[int, float]]]:
+    """Преобразует ребра в словарь sku -> [(neighbor_sku, cosine), ...]."""
+    if type(top_k) is not int or top_k < 1:
+        raise ValueError("top_k должен быть положительным целым.")
+    neighbors = item_neighbor_table(edges).groupby("sku_a", sort=False).head(top_k)
+    result: dict[int, list[tuple[int, float]]] = {}
+    for sku, other, score in neighbors.itertuples(index=False, name=None):
+        result.setdefault(int(sku), []).append((int(other), float(score)))
     return result
 
 
@@ -450,7 +471,7 @@ def run_data_pipeline(raw_data_dir: str, processed_data_dir: str, **kwargs) -> N
         raise TypeError(f"Неизвестные параметры: {sorted(kwargs.keys() - allowed)}")
     events, catalog, inventory = load_raw_data(raw_data_dir, kwargs.get("sample_mod", 1), kwargs.get("sample_rem", 0))
     tables = build_tables(events, catalog, val_start=kwargs.get("val_start", "2024-05-01"),
-                          test_start=kwargs.get("test_start", "2024-05-16"), gap_minutes=kwargs.get("gap_minutes", 60),
+                          test_start=kwargs.get("test_start", "2024-05-16"), gap_minutes=kwargs.get("gap_minutes", SESSION_GAP_MINUTES),
                           observation_start=inventory["date"].min(), observation_end=inventory["date"].max() + pd.Timedelta(days=1))
     personas = select_personas(tables["sessions_meta"], tables["session_targets"], catalog, kwargs.get("persona_count", 4))
     save_artifacts(tables, personas, processed_data_dir)

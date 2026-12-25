@@ -2,6 +2,7 @@ import unittest
 import pandas as pd
 import numpy as np
 from src.feature_store import FeatureStore
+from src.data_and_personas import sessionize_events
 from src.modeling_and_eval import CartRanker
 
 class IntervalTests(unittest.TestCase):
@@ -130,5 +131,203 @@ class IntervalTests(unittest.TestCase):
         self.assertEqual(out.loc[1,'feat_cycle_days_since_last'],5)
         fs.fit(train.iloc[:1],catalog)
         self.assertTrue(fs.sku_intervals_.empty)
+
+class CandidateTests(unittest.TestCase):
+    def setUp(self):
+        skus = list(range(1, 28))
+        self.catalog = pd.DataFrame({"sku": skus, "sku_name": [f"Товар {sku}" for sku in skus], "category": "Еда"})
+        self.sessions = pd.DataFrame({"session_id": ["target"], "user_client_id": [7],
+                                      "session_start_ts": [pd.Timestamp("2026-02-01")]})
+
+    @staticmethod
+    def basket(user, visit, skus, date="2026-01-01"):
+        return pd.DataFrame({"user_client_id": user, "session_id": visit, "sku": list(skus),
+                             "timestamp": pd.Timestamp(date), "action_type": "to_cart", "is_cart_add": 1,
+                             "search_query": "", "action_family": "cart"})
+
+    def test_visit_count_includes_interest_without_a_purchase(self):
+        adds = self.basket(7, "a", [1, 1, 2])
+        view = self.basket(7, "b", [3]).assign(action_type="view", is_cart_add=0)
+        history = pd.concat([adds, view, self.basket(9, "c", [3]), self.basket(7, "d", [4], "2026-02-01")])
+        fs = FeatureStore().fit(adds, self.catalog)
+        result = fs.build_offline_dataset(self.sessions, history, self.catalog)
+        self.assertTrue(result["feat_user_history_visits"].eq(2).all())
+        first = fs.build_online_features(pd.DataFrame(), pd.Timestamp("2026-02-01"), self.catalog)
+        self.assertTrue(first["feat_user_history_visits"].eq(0).all())
+
+    def test_categorical_visit_ids_match_plain_ids(self):
+        view = self.basket(9, "b", [3]).assign(action_type="view", is_cart_add=0)
+        history = pd.concat([self.basket(7, "a", [1, 2]), view, self.basket(9, "c", [4], "2026-01-08"),
+                             self.basket(7, "d", [1], "2026-01-11")], ignore_index=True)
+        sessions = pd.concat([self.sessions, self.sessions.assign(session_id="other", user_client_id=9)])
+        fs = FeatureStore().fit(history, self.catalog)
+        now = pd.Timestamp("2026-02-01")
+        categorical = history.astype({"session_id": "category"})
+        refit = FeatureStore().fit(categorical, self.catalog)
+        pd.testing.assert_series_equal(refit.sku_intervals_, fs.sku_intervals_)
+        targets = sessions.astype({"session_id": "category", "user_client_id": "category"})
+        pd.testing.assert_frame_equal(
+            fs.build_offline_dataset(targets, history, self.catalog),
+            fs.build_offline_dataset(sessions, history, self.catalog),
+        )
+        for name, build in (
+            ("offline", lambda events: fs.build_offline_dataset(sessions, events, self.catalog)),
+            # В категориях остаются номера визитов другого пользователя.
+            ("online", lambda events: fs.build_online_features(
+                events.loc[events["user_client_id"].eq(7)], now, self.catalog)),
+        ):
+            with self.subTest(mode=name):
+                pd.testing.assert_frame_equal(build(categorical), build(history))
+
+    def test_repeated_additions_match_the_profile_basket(self):
+        profile = self.basket(7, "a", [1, 2])
+        raw = self.basket(7, "a", [1, 1, 2])
+        raw["timestamp"] += pd.to_timedelta([0, 1, 2], unit="m")
+        fs = FeatureStore().fit(raw, self.catalog)
+        offline = fs.build_offline_dataset(self.sessions, raw, self.catalog)
+        online = fs.build_online_features(profile, pd.Timestamp("2026-02-01"), self.catalog)
+        cols = ["sku", "feat_u2s_time_decay", "feat_cycle_days_since_last", "candidate_raw_score"]
+        pd.testing.assert_frame_equal(offline[cols], online[cols])
+
+    def test_fit_cannot_learn_from_the_target_visit(self):
+        past = pd.concat([self.basket(7, "a", [1]), self.basket(8, "b", [1, 2])])
+        train = pd.concat([past, self.basket(7, "target", [1, 2], "2026-02-01")])
+        fs = FeatureStore().fit(train, self.catalog)
+        with self.assertRaisesRegex(ValueError, "before"):
+            fs.build_offline_dataset(self.sessions, train, self.catalog)
+        fs.fit(train, self.catalog, before=self.sessions["session_start_ts"].min())
+        actual = fs.build_offline_dataset(self.sessions, train, self.catalog)
+        expected = FeatureStore().fit(past, self.catalog).build_offline_dataset(self.sessions, past, self.catalog)
+        pd.testing.assert_frame_equal(actual, expected)
+        self.assertEqual(actual["source_collab"].sum(), 0)
+
+    def test_fit_uses_only_complete_visits_before_cutoff(self):
+        complete = self.basket(7, "a", [1, 2])
+        ongoing = self.basket(8, "a", [1, 2, 3], "2026-01-31 23:50")
+        ongoing["timestamp"] += pd.to_timedelta([0, 5, 15], unit="m")
+        start = self.sessions["session_start_ts"].min()
+        for rows in (ongoing, ongoing.iloc[:2]):
+            fs = FeatureStore().fit(pd.concat([complete, rows]), self.catalog, before=start)
+            self.assertEqual(len(fs.item_neighbors_), 0)
+            assert fs.sku_popularity_ is not None
+            self.assertEqual(fs.sku_popularity_["sku"].tolist(), [1, 2])
+            fs.fit(pd.concat([complete, rows]), self.catalog, before=start + pd.Timedelta(hours=2))
+            self.assertEqual(len(fs.item_neighbors_), 2)
+
+    def test_fit_respects_the_configured_visit_timeout(self):
+        start = self.sessions["session_start_ts"].min()
+        for minutes, age, closed in [(90, 75, False), (30, 45, True)]:
+            with self.subTest(gap_minutes=minutes):
+                recent = self.basket(8, "recent", [1, 2], start - pd.Timedelta(minutes=age))
+                train = sessionize_events(pd.concat([self.basket(7, "old", [1, 2]), recent]), minutes)
+                fs = FeatureStore().fit(train, self.catalog, before=start)
+                self.assertEqual(len(fs.item_neighbors_), 2 if closed else 0)
+
+    def test_fit_cutoff_cannot_be_later_than_a_prediction_even_with_empty_train(self):
+        start = self.sessions["session_start_ts"].min()
+        events = self.basket(7, "a", [1], start)
+        fs = FeatureStore().fit(events, self.catalog, before=start + pd.Timedelta(minutes=15))
+        with self.assertRaisesRegex(ValueError, "before"):
+            fs.build_online_features(events, start, self.catalog)
+
+    def test_invalid_cutoff_and_sources_have_clear_errors(self):
+        history = self.basket(7, "a", [1])
+        with self.assertRaisesRegex(ValueError, "before"):
+            FeatureStore().fit(history, self.catalog, before=pd.Timestamp("NaT"))
+        fs = FeatureStore().fit(history, self.catalog)
+        self.assertRaisesRegex(ValueError, "habit", fs.build_offline_dataset,
+                               self.sessions, history, self.catalog, sources=["habit"])
+
+    def test_failed_refit_blocks_predictions_until_fit_succeeds(self):
+        future = self.basket(8, "march", [2], "2026-03-05")
+        past = self.basket(8, "january", [1], "2026-01-05")
+        fs = FeatureStore().fit(future, self.catalog)
+        duplicate = pd.concat([self.catalog, self.catalog.iloc[:1]], ignore_index=True)
+        start = self.sessions["session_start_ts"].min()
+        with self.assertRaises(ValueError):
+            fs.fit(past, duplicate, before=start)
+        with self.assertRaises(RuntimeError):
+            fs.build_online_features(pd.DataFrame(), start, self.catalog)
+        fs.fit(past, self.catalog, before=start)
+        result = fs.build_online_features(pd.DataFrame(), start, self.catalog)
+        self.assertEqual(result["sku"].tolist(), [1])
+
+    def test_only_new_neighbor_survives_in_a_dense_group(self):
+        catalog = pd.DataFrame({"sku": range(1, 98), "sku_name": "Товар", "category": "Еда"})
+        train = pd.concat([self.basket(i, "a", range(1, 18)) for i in (1, 2)]
+                          + [self.basket(i, "b", range(18, 98)) for i in (3, 4, 5)])
+        history = self.basket(7, "past", range(1, 17))
+        fs = FeatureStore().fit(train, catalog)
+        result = fs.build_online_features(history, pd.Timestamp("2026-02-01"), catalog)
+        links = result.loc[result["source_collab"].eq(1)]
+        self.assertEqual(links["sku"].tolist(), [17])
+        self.assertEqual(links["feat_u2s_collab_score"].tolist(), [1.0])
+        # При одной знакомой позиции сохраняем и шестнадцатого соседа, доступного в main.
+        result = fs.build_online_features(history.iloc[:1], pd.Timestamp("2026-02-01"), catalog)
+        self.assertIn(17, result.loc[result["source_collab"].eq(1), "sku"].tolist())
+
+    def test_neighbor_limit_applies_to_available_new_items_per_visit(self):
+        train = pd.concat([self.basket(i, "a", range(1, 28)) for i in (8, 9)])
+        fs = FeatureStore().fit(train, self.catalog)
+        catalog = self.catalog[self.catalog["sku"].gt(4)]
+        sessions = pd.concat([self.sessions, self.sessions.assign(user_client_id=6)])
+        history = pd.concat([self.basket(7, "past", range(5, 10)), self.basket(6, "past", [27])])
+        result = fs.build_offline_dataset(sessions, history, catalog, sources={"collab"})
+        self.assertEqual(result.loc[result["user_client_id"].eq(7), "sku"].tolist(), list(range(10, 28)))
+        self.assertEqual(result.loc[result["user_client_id"].eq(6), "sku"].tolist(), list(range(5, 25)))
+
+    def test_cold_top_k_preserves_popularity_below_score_floor(self):
+        for count in (100, 50_000):
+            train = self.basket(8, "past", [3] * count + [2, 2, 1])
+            fs = FeatureStore().fit(train, self.catalog)
+            for k in (2, 80):
+                with self.subTest(count=count, top_k=k):
+                    result = fs.build_offline_dataset(self.sessions, pd.DataFrame(), self.catalog,
+                                                      top_k=k, sources={"cold"})
+                    self.assertEqual(result["sku"].head(2).tolist(), [3, 2])
+
+    def test_collab_top_k_preserves_cosine_order(self):
+        train = pd.concat([self.basket(i, "a", [3, 1, 2]) for i in (8, 9)] + [self.basket(10, "a", [1])])
+        fs = FeatureStore().fit(train, self.catalog)
+        history = self.basket(7, "past", [3])
+        for k in (1, 80):
+            with self.subTest(top_k=k):
+                result = fs.build_offline_dataset(self.sessions, history, self.catalog,
+                                                  top_k=k, sources={"collab"})
+                self.assertEqual(result["sku"].tolist(), [2, 1][:k])
+
+    def test_collab_ties_use_sku_even_if_second_item_is_more_popular(self):
+        baskets = [[3, 1, 2]] * 2 + [[3, 2]] * 2 + [[2]] * 4
+        train = pd.concat([self.basket(8, str(i), basket) for i, basket in enumerate(baskets)])
+        fs = FeatureStore().fit(train, self.catalog)
+        result = fs.build_offline_dataset(self.sessions, self.basket(7, "past", [3]),
+                                          self.catalog, sources={"collab"})
+        self.assertEqual(result["sku"].tolist(), [1, 2])
+
+    def test_known_items_do_not_use_up_the_neighbor_limit(self):
+        train = pd.concat([self.basket(user, str(i), basket) for user in (8, 9)
+                           for i, basket in enumerate((range(1, 14), range(14, 26), [1, 26], [14, 27]))])
+        fs = FeatureStore().fit(train, self.catalog)
+        result = fs.build_offline_dataset(self.sessions, self.basket(7, "a", range(1, 26)), self.catalog)
+        links = result.loc[result["source_collab"].eq(1)]
+        self.assertEqual(set(links["sku"]), {26, 27})
+        self.assertTrue(links["is_new_item"].eq(1).all())
+
+    def test_disabled_sources_do_not_affect_the_top_k(self):
+        train = pd.concat([self.basket(i, "a", [1, 2]) for i in (8, 9)] + [self.basket(10, "a", [1])])
+        history = pd.concat([self.basket(7, "b", [1]),
+                             self.basket(7, "c", [2], "2026-01-31").assign(action_type="view", is_cart_add=0)])
+        fs = FeatureStore().fit(train, self.catalog)
+        for sources, expected in (({"cold"}, 1), ({"cold", "search"}, 2), ({"cold", "collab"}, 2)):
+            with self.subTest(sources=sources):
+                result = fs.build_offline_dataset(self.sessions, history, self.catalog, top_k=1, sources=sources)
+                self.assertEqual(result["sku"].tolist(), [expected])
+                self.assertEqual(result.iloc[0]["is_new_item"], int(expected == 2))
+                if expected == 2:
+                    # Отключение источника кандидатов не отменяет факт просмотра для метрик.
+                    self.assertEqual(result.iloc[0]["feat_u2s_view_count"], 1)
+                for source in {"habit", "cold", "collab", "search"} - sources:
+                    self.assertEqual(result.iloc[0][f"source_{source}"], 0)
+
 
 if __name__ == '__main__': unittest.main()

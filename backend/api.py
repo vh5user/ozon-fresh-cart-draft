@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt, StrictStr
 
 from src.contracts import CONTRACT_SCHEMAS, validate_contract
-from src.data_and_personas import CatalogSearcher
+from src.data_and_personas import CatalogSearcher, visit_deadlines
 from src.explainer import CartExplainer, collaborative_candidates
 from src.feature_store import FeatureStore
 from src.modeling_and_eval import CartRanker
@@ -162,6 +162,7 @@ class _Session:
     history: list[_Visit] = field(default_factory=list)
     draft_skus: set[int] = field(default_factory=set)
     interest: pd.DataFrame | None = None
+    visits_before_profile: int = 0
     last_purchase_response: JSONResponse | None = None
 
     def after_purchase(self, items: list[dict], days: int) -> "_Session":
@@ -180,7 +181,7 @@ class _Session:
             interest = interest.loc[interest["timestamp"] < pd.Timestamp(last.date.value)]
         return _Session(
             self.user_id, last.number, last.date, train_cutoff=last.date,
-            history=self.history[:-1], interest=interest,
+            history=self.history[:-1], interest=interest, visits_before_profile=self.visits_before_profile,
         )
 
     def replay_purchase(self, number: int, quantities: dict[int, int], days_passed: int) -> JSONResponse:
@@ -482,7 +483,7 @@ def _train_events(data_dir: Path) -> pd.DataFrame:
     events_path = data_dir / "events_sessionized.parquet"
     meta_path = data_dir / "sessions_meta.parquet"
     if not events_path.exists() or not meta_path.exists():
-        return pd.DataFrame(columns=CONTRACT_SCHEMAS["events_sessionized"])
+        return pd.DataFrame(columns=[*CONTRACT_SCHEMAS["events_sessionized"], "visit_deadline"])
     events = pd.read_parquet(events_path)
     meta = pd.read_parquet(meta_path)
     validate_contract(meta, "sessions_meta")
@@ -490,12 +491,17 @@ def _train_events(data_dir: Path) -> pd.DataFrame:
     train = meta.loc[meta["split"] == "train", keys]
     selected = events.merge(train, on=keys, how="inner", validate="many_to_one")
     selected["timestamp"] = pd.to_datetime(selected["timestamp"], utc=True).dt.tz_localize(None)
-    return selected.sort_values("timestamp", ignore_index=True)
+    selected["visit_deadline"] = visit_deadlines(selected, selected["timestamp"])
+    return selected.sort_values("visit_deadline", kind="stable", ignore_index=True)
 
 
 def _past_interest(events: pd.DataFrame, session: _Session) -> pd.DataFrame:
-    """Фиксирует события до выбранного визита и связывает их с нумерацией профиля."""
-    past = events.loc[events["timestamp"] < pd.Timestamp(session.train_cutoff.value)].copy()
+    """Источником покупок остается профиль. Из журнала переносим только прошлый интерес."""
+    past = events.loc[
+        (events["timestamp"] < pd.Timestamp(session.train_cutoff.value))
+        & events["action_type"].isin(["view", "click", "favorite", "search"])
+        & events["is_cart_add"].eq(0)
+    ].copy()
     if past.empty:
         return past
     visits = session.history
@@ -586,19 +592,15 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         return train, ranker, path.name if has_weights else "demo"
 
     @lru_cache(maxsize=8)
-    def profile_interest(user_id: int | str) -> pd.DataFrame | None:
-        """Читает только события интереса владельца профиля, независимо от разметки train."""
+    def profile_events(user_id: int | str) -> pd.DataFrame | None:
+        """Для подсчета визитов нужны все типы событий владельца профиля."""
         path = data_dir / "events_sessionized.parquet"
         if not path.exists():
             return None
         try:
             source = ds.dataset(path, format="parquet")
             owner = ds.field("user_client_id").cast("string") == str(user_id)
-            actions = ds.field("action_type").isin(["view", "click", "favorite", "search"])
-            table = source.to_table(
-                columns=CONTRACT_SCHEMAS["events_sessionized"],
-                filter=owner & actions & (ds.field("is_cart_add") == 0),
-            )
+            table = source.to_table(columns=CONTRACT_SCHEMAS["events_sessionized"], filter=owner)
             events = table.to_pandas().astype(_EVENT_DTYPES)
             events["timestamp"] = pd.to_datetime(events["timestamp"], utc=True).dt.tz_localize(None)
             return events
@@ -623,7 +625,7 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         train, ranker, model_source = load_artifacts()
         try:
             cutoff = pd.Timestamp(session.train_cutoff.value)
-            end = train["timestamp"].searchsorted(cutoff, side="left")
+            end = train["visit_deadline"].searchsorted(cutoff, side="left")
             demo_rows = session.history_catalog(index.catalog) if source == "demo" else None
             store, has_popularity, catalog = feature_store(int(end), demo_rows)
             events = session.model_events(catalog)
@@ -631,9 +633,9 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             features = store.build_online_features(events, pd.Timestamp(session.date.value), catalog)
             # В train могут остаться связи с товарами вне локального справочника.
             features = features.loc[features["sku"].isin(catalog["sku"])]
-            # Профиль хранит и визиты без покупок. Текущий шаг в историю еще не входит.
-            if "feat_user_history_visits" not in features:
-                features = features.assign(feat_user_history_visits=len(session.history))
+            # Внутри профиля считаем каждый завершенный шаг, даже если он пустой.
+            visits = session.visits_before_profile + len(session.history)
+            features = features.assign(feat_user_history_visits=visits)
             missing = {key: value for key, value in _RANKING_DEFAULTS.items() if key not in features}
             defaults = missing.copy() if ranker.include_exploration or ranker.resolve_substitutes else {}
             if ranker.model_type == "ml_boosting":
@@ -720,8 +722,11 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             profiles, _ = _read_profiles(personas_path)
         session = _initial_session(request, profiles)
         if request.persona_id is not None:
-            events = profile_interest(session.user_id)
+            events = profile_events(session.user_id)
             if events is not None:
+                first = session.history[0].date if session.history else session.date
+                earlier = events["timestamp"] < pd.Timestamp(first.value)
+                session.visits_before_profile = int(events.loc[earlier, "session_id"].nunique())
                 session.interest = _past_interest(events, session)
         with lock:
             hit_rate = 0.0

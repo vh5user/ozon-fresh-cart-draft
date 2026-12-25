@@ -220,9 +220,11 @@ class CartExplainer:
         for row in _unique_items(items, self._visits):
             probability = float(row["pred_prob"])
             tag = _reason_tag(row, self._has_popularity)
-            text = f"Шанс добавления в корзину составляет {probability:.0%}."
+            text = f"Оценка модели {probability:.0%}."
             if tag in _REASON_TEXT:
                 text = f"{_REASON_TEXT[tag]} {text}"
+            elif not self._visits and probability == 0 and _signal(row["source_cold"]) == 1:
+                text = "Товар из каталога. Для персонального подбора пока мало данных."
             item = {
                 "sku": int(row["sku"]),
                 "sku_name": row["sku_name"],
