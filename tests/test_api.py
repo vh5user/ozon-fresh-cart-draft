@@ -233,6 +233,20 @@ class DemoApiTests(unittest.TestCase):
             self.assertTrue({802, 803}.isdisjoint(cards))
         self.assertEqual(json.loads(self.get("/api/catalog/search?q=101")[2])[0]["sku_name"], "Молоко 3,2%")
 
+    def test_profile_hit_rate_uses_the_draft_before_the_last_purchase(self) -> None:
+        """На шаге 3 сравниваем прогноз шага 2 с покупкой шага 2 по уникальным SKU."""
+        visits = self.write_profile()["visits"]
+        visits[1]["items"].append({"sku": 801, "qty": 5})
+        self.write_profile(visits=visits)
+        _, state = self.post("init", {"persona_id": "p", "visit_index": 3})
+        self.assertEqual(state["model_telemetry"]["last_visit_hit_rate"], 0.5)
+        self.assertEqual(len(state["history_summary"]), 2)
+        self.assertEqual(state["history_summary"][-1]["items_count"], 6)
+        _, next_state = self.post("purchase", {"playground_session_id": state["playground_session_id"],
+                                               "items": [{"sku": 801, "qty": 1}], "days_passed": 1,
+                                               "expected_visit_number": 3})
+        self.assertEqual(next_state["model_telemetry"]["last_visit_hit_rate"], 1.0)
+
     def test_feature_store_fits_the_session_catalog(self) -> None:
         """При одном срезе train разные карточки одного SKU требуют отдельного расчета."""
         first = self.write_profile()
@@ -244,13 +258,16 @@ class DemoApiTests(unittest.TestCase):
                 self.post("init", {"persona_id": profile, "visit_index": 3})
 
         products = [("Тыква", "Овощи"), ("Молоко 3,2%", "Молочные продукты")]
-        for call, product in zip(fit.call_args_list, products):
-            catalog = call.args[2].set_index("sku")
-            self.assertEqual(tuple(catalog.loc[101, ["sku_name", "category"]]), product)
-            self.assertEqual(catalog.loc[801, "category"], "Фрукты")
-            self.assertEqual(catalog.loc[802, "category"], "Хлеб")
-            self.assertNotIn(803, catalog.index)
-        self.assertEqual(fit.call_count, 2)
+        # У каждого профиля свой каталог до и после второй покупки.
+        self.assertEqual(fit.call_count, 4)
+        catalogs = [call.args[2].set_index("sku") for call in fit.call_args_list]
+        for product, before, after in zip(products, catalogs[::2], catalogs[1::2]):
+            self.assertNotIn(802, before.index)
+            self.assertEqual(after.loc[802, "category"], "Хлеб")
+            for catalog in (before, after):
+                self.assertEqual(tuple(catalog.loc[101, ["sku_name", "category"]]), product)
+                self.assertEqual(catalog.loc[801, "category"], "Фрукты")
+                self.assertNotIn(803, catalog.index)
 
     def test_partial_profile_metadata_does_not_mix_with_demo_products(self) -> None:
         """При совпадении SKU разные товары не обмениваются названием и категорией."""
@@ -356,6 +373,34 @@ class DemoApiTests(unittest.TestCase):
         _, after = self.post("purchase", order)
         self.assertEqual(after["visit_number"], 4)
         self.assertEqual(self.post("purchase", order)[1], after)
+
+    def test_demo_additions_keep_categories_after_purchase(self) -> None:
+        """Без parquet подписи двух добавок остаются в пределах их сессий."""
+        additions = self.profile_additions()
+        additions[0]["title"] = "База + Молоко пастеризованное 2,5% 930 мл"
+        additions[1]["title"] = "База + Вода газированная Рычал-Су, 1 л"
+        self.write_profile(demo_presets=additions)
+        for key, sku, category in (("addition_1", 901, "Пастеризованное молоко"), ("addition_2", 902, "Газированная")):
+            with self.subTest(preset=key):
+                _, first = self.post("init", {"preset_id": key})
+                _, second = self.post("purchase", {"playground_session_id": first["playground_session_id"],
+                                                   "days_passed": 1, "items": [{"sku": sku, "qty": 1}]})
+                for state in (first, second):
+                    cards = {row["sku"]: row["category"] for row in state["draft"] + state["explore"]}
+                    self.assertEqual(cards[sku], category)
+                    self.assertEqual({901, 902}.intersection(cards), {sku})
+
+    def test_preset_uses_category_from_full_catalog(self) -> None:
+        """При наличии справочника заголовок пресета не определяет категорию."""
+        additions = self.profile_additions()
+        additions[0]["title"] = "База + Молоко пастеризованное 2,5% 930 мл"
+        self.write_profile(demo_presets=additions)
+        catalog = pd.DataFrame({"sku": [801, 901, 902], "sku_name": ["Ананас", "Молоко", "Кофе"],
+                                "category": ["Фрукты", "Молочные продукты", "Напитки"]})
+        catalog.to_parquet(self.personas_path.with_name("sku_catalog_clean.parquet"))
+        _, state = self.post("init", {"preset_id": "addition_1"})
+        cards = {row["sku"]: row["category"] for row in state["draft"] + state["explore"]}
+        self.assertEqual(cards[901], "Молочные продукты")
 
     def test_preset_addition_does_not_inherit_unrelated_demo_category(self) -> None:
         """Под номером 102 в пресете U1 чай, в обычной и автоматической покупке хлеб."""
@@ -469,8 +514,11 @@ class DemoApiTests(unittest.TestCase):
                 "playground_session_id": first["playground_session_id"], "days_passed": 8,
                 "items": [{"sku": 102, "qty": 3}],
             })
-        self.assertEqual(online.call_count, 2)
-        for i, call in enumerate(online.call_args_list):
+        self.assertEqual(online.call_count, 3)
+        previous = online.call_args_list[0].args[1]
+        self.assertEqual(previous["action_type"].tolist(), ["click"])
+        self.assertEqual(online.call_args_list[0].args[2], pd.Timestamp("2026-02-01 07:00"))
+        for i, call in enumerate(online.call_args_list[1:]):
             history = call.args[1]
             self.assertIsInstance(history["search_query"].dtype, pd.StringDtype)
             interest = history.loc[history["is_cart_add"] == 0]
@@ -524,18 +572,53 @@ class DemoApiTests(unittest.TestCase):
             _, state = self.post("init", {})
         self.assertFalse(state["model_telemetry"]["is_cold_start"])
 
+    def test_popular_product_with_joint_purchases_has_collab_reason(self) -> None:
+        """Популярность не отменяет подтвержденную связь с покупкой пользователя."""
+        keys = {"session_id": [1, 2], "user_client_id": [10, 20]}
+        meta = pd.DataFrame({**keys, "session_start_ts": pd.Timestamp("2026-01-01"), "split": "train"})
+        meta.to_parquet(self.personas_path.with_name("sessions_meta.parquet"))
+        events = meta[["session_id", "user_client_id"]].merge(pd.DataFrame({"sku": [101, 102]}), how="cross")
+        events = events.assign(timestamp=pd.Timestamp("2026-01-01"), action_type="to_cart", action_family="to_cart",
+                               is_cart_add=1, search_query=None)
+        events.to_parquet(self.personas_path.with_name("events_sessionized.parquet"))
+        self.write_profile()
+        _, state = self.post("init", {"persona_id": "p", "visit_index": 2})
+        reasons = {row["sku"]: row["reason_tag"] for row in state["explore"]}
+        self.assertEqual(reasons[102], "collab")
+
+    def test_profile_distinguishes_favorites_clicks_and_views(self) -> None:
+        """Объяснение учитывает действие владельца до визита и не меняется при сдвиге даты."""
+        self.write_profile()
+        events = pd.DataFrame({
+            "user_client_id": [1, 1, 1, 2, 1], "session_id": [1, 1, 1, 2, 3],
+            "action_type": ["favorite", "click", "view", "favorite", "favorite"],
+            "sku": [201, 202, 203, 202, 203], "is_cart_add": 0, "search_query": None,
+            "timestamp": pd.to_datetime(["2026-01-31"] * 4 + ["2026-02-01 10:00"], format="mixed"),
+        })
+        events["action_family"] = events["action_type"]
+        events.to_parquet(self.personas_path.with_name("events_sessionized.parquet"))
+        _, first = self.post("init", {"persona_id": "p"})
+        _, second = self.post("purchase", {"playground_session_id": first["playground_session_id"],
+                                           "days_passed": 7, "items": [{"sku": 101, "qty": 1}]})
+        for state in (first, second):
+            tags = {row["sku"]: row["reason_tag"] for row in state["explore"]}
+            self.assertEqual([tags[sku] for sku in (201, 202, 203)], ["favorite", "click", "view"])
+
     def test_collab_ends_cold_start_only_for_personal_candidates(self) -> None:
         """При двойном флаге старого U2 товар остается неперсональным."""
         features = pd.DataFrame([{
             "session_id": 1, "user_client_id": 0, "sku": 101, "is_new_item": 1,
             "source_habit": 0, "source_search": 0, "source_collab": 1, "candidate_raw_score": 0.1,
         }])
-        for cold, expected in ((1, "model_score"), (0, "collab")):
-            with self.subTest(cold=cold), patch.object(
-                FeatureStore, "build_online_features", return_value=features.assign(source_cold=cold)
+        for cold, score, expected in ((1, None, "model_score"), (0, None, "collab"), (1, 0.6, "collab")):
+            signals = features.assign(source_cold=cold)
+            if score is not None:
+                signals["feat_u2s_collab_score"] = score
+            with self.subTest(cold=cold, score=score), patch.object(
+                FeatureStore, "build_online_features", return_value=signals
             ):
                 _, state = self.post("init", {})
-                self.assertEqual(state["model_telemetry"]["is_cold_start"], bool(cold))
+                self.assertEqual(state["model_telemetry"]["is_cold_start"], expected == "model_score")
                 self.assertEqual(state["explore"][0]["reason_tag"], expected)
 
     def test_unserializable_recommendation_does_not_save_purchase(self) -> None:
@@ -654,13 +737,57 @@ class DemoApiTests(unittest.TestCase):
         _, fresh = self.post("init", {})
         self.assertEqual([row["sku"] for row in fresh["explore"]], [1, 2, 3])
 
+    def test_cohort_limits_follow_completed_visits(self) -> None:
+        """Для первого заказа лимит равен трем, со второго он зависит от размера корзины."""
+        CartRanker(model_type="time_decay", use_cohort_thresholds=True).save(
+            self.personas_path.with_name("cart_ranker.pkl")
+        )
+        _, state = self.post("init", {})
+        items = [{"sku": sku, "qty": 1} for sku in (101, 102, 201, 202)]
+        for expected in (3, 4):
+            _, state = self.post("purchase", {"playground_session_id": state["playground_session_id"],
+                                               "items": items, "days_passed": 1})
+            self.assertEqual(len(state["draft"]), expected)
+
+    def test_cohort_counts_profile_history_before_current_step(self) -> None:
+        """Лимит для среднего размера 2 растет с двух до трех после шестого визита."""
+        CartRanker(model_type="time_decay", use_cohort_thresholds=True).save(
+            self.personas_path.with_name("cart_ranker.pkl")
+        )
+        baskets = [(101, 102), (101, 201), (102, 201)] * 2 + [(202, 203)]
+        visits = [
+            {"visit_index": i, "timestamp": f"2026-02-0{i}T10:00:00", "days_since_prev": int(i > 1),
+             "items": [{"sku": sku, "qty": 1} for sku in basket]}
+            for i, basket in enumerate(baskets, 1)
+        ]
+        self.write_profile(visits=visits)
+        for step, expected in ((6, 2), (7, 3)):
+            _, state = self.post("init", {"persona_id": "p", "visit_index": step})
+            self.assertEqual(len(state["draft"]), expected)
+
+    def test_saved_boosting_model_gets_actual_history_depth(self) -> None:
+        """На этапе 8 число завершенных визитов участвует и в самом прогнозе."""
+        train, _, _ = generate_synthetic_benchmark(n_train_sessions=20, n_test_sessions=1)
+        train = train.drop(columns=train.filter(regex="^feat_").columns)
+        train["feat_user_history_visits"] = train.index % 4
+        train["target"] = (train["feat_user_history_visits"] >= 2).astype("int8")
+        ranker = CartRanker(include_exploration=True, include_collab=True, use_cohort_thresholds=True)
+        ranker.fit(train).save(self.personas_path.with_name("cart_ranker.pkl"))
+        self.write_profile()
+        _, before = self.post("init", {"persona_id": "p", "visit_index": 2})
+        headers, after = self.post("init", {"persona_id": "p", "visit_index": 3})
+        self.assertFalse(before["draft"])
+        self.assertTrue(after["draft"])
+        self.assertEqual(headers["x-features-source"], "full")
+
     def test_saved_boosting_model_with_incomplete_features(self) -> None:
         """Модель этапа 6 работает с U2 без искусственных сигналов в объяснениях."""
         train, _, _ = generate_synthetic_benchmark(n_train_sessions=5, n_test_sessions=1)
         ranker = CartRanker(include_exploration=True, resolve_substitutes=True).fit(train)
         ranker.save(self.personas_path.with_name("cart_ranker.pkl"))
         original = FeatureStore.build_online_features
-        dropped = ["feat_u2s_view_count", "feat_u2s_search_hits", "feat_u2s_days_since_view", "feat_u2s_category_cooccurrence"]
+        dropped = ["feat_u2s_view_count", "feat_u2s_search_hits", "feat_u2s_days_since_view",
+                   "feat_u2s_category_cooccurrence", "feat_ctx_is_weekend"]
         with patch.object(
             FeatureStore,
             "build_online_features",
@@ -669,10 +796,7 @@ class DemoApiTests(unittest.TestCase):
             headers, data = self.post("init", {"persona_id": "demo-weekly", "visit_index": 2})
         self.assertEqual(headers["x-model-source"], "cart_ranker.pkl")
         self.assertEqual(headers["x-features-source"], "partial")
-        self.assertEqual(set(headers["x-feature-defaults"].split(",")), {
-            "feat_u2s_view_count", "feat_u2s_search_hits", "feat_u2s_days_since_view",
-            "feat_u2s_category_cooccurrence",
-        })
+        self.assertEqual(set(headers["x-feature-defaults"].split(",")), set(dropped))
         self.assertEqual(data["model_telemetry"]["model_version"], "ml_boosting")
         cards = data["draft"] + data["explore"]
         self.assertTrue(cards)
