@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from src.data_and_personas import (
-    ACTIONS, CatalogSearcher, build_tables, build_item_to_item, item_to_item_index, category_pair_statistics, clean_events, enrich_catalog,
+    ACTIONS, CatalogSearcher, build_tables, build_item_to_item, item_neighbor_table, item_to_item_index, category_pair_statistics, clean_events, enrich_catalog,
     inspect_raw_data, interest_before_first_add,
     load_raw_data, run_data_pipeline, select_personas, sessionize_events, regular_cycles,
 )
@@ -41,6 +41,17 @@ def profile_fixture() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
 
 
 class DataTests(unittest.TestCase):
+    def test_complete_item_index_preserves_links_for_personal_filtering(self) -> None:
+        catalog = pd.DataFrame({"sku": range(1, 301)})
+        first = pd.DataFrame({"session_id": 1, "user_client_id": 1, "sku": range(1, 301)})
+        second = pd.DataFrame({"session_id": 2, "user_client_id": 1, "sku": range(280, 301)})
+        graph = build_item_to_item(pd.concat([first, second]), catalog)
+        limited = item_to_item_index(graph)
+        complete = item_neighbor_table(graph)
+        self.assertEqual(limited[300], [(i, 1.0) for i in range(280, 295)])
+        self.assertEqual(complete.loc[complete.sku_a.eq(300), "sku_b"].tolist(), list(range(280, 300)))
+        self.assertEqual(complete.loc[complete.sku_a.eq(280), "sku_b"].iloc[-1], 300)
+
     def test_item_to_item_binary_counts_support_and_top_k(self) -> None:
         targets = pd.DataFrame([
             (1, 1, 10), (1, 1, 10), (1, 1, 20), (1, 1, 30),

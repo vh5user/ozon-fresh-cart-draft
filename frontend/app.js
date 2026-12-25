@@ -209,6 +209,7 @@ let pendingPurchase = null;
 let needsNewSession = false;
 let searchRequest = null;
 let searchTimer = null;
+let searchDeferred = false;
 
 function showStatus(node, message, state = "") {
   node.textContent = message;
@@ -331,6 +332,9 @@ function renderProduct(product, inCart) {
 }
 
 function updateCart() {
+  for (const status of [scenarioStatus, catalogStatus]) {
+    if (status.dataset.state === "success") showStatus(status, "");
+  }
   const locked = busy || !!pendingPurchase;
   for (const button of document.querySelectorAll(".preset-buttons button, .play-visit")) button.disabled = locked;
   previousVisit.disabled = locked || !playing || playing.position === 0;
@@ -424,7 +428,7 @@ function renderSessionDetails(headers) {
     ["Модель", info.model_version],
     ["Позиций в прогнозе", info.draft_size],
     ["Персональные сигналы", info.is_cold_start ? "Пока нет" : "Есть"],
-    ["Покрытие прошлой покупки", session.history_summary.length ? percentFormat.format(info.last_visit_hit_rate) : "—"],
+    ["Покрытие прошлой покупки", session.history_summary.at(-1)?.items_count ? percentFormat.format(info.last_visit_hit_rate) : "—"],
   ];
   modelTelemetry.replaceChildren(...measurements.map(([title, value]) => {
     const entry = element("div", "telemetry-row");
@@ -439,14 +443,19 @@ function acceptSession(data, headers) {
   renderSessionDetails(headers);
 }
 
-function clearSearch() {
+function clearSearchResults() {
   window.clearTimeout(searchTimer);
+  searchDeferred = false;
   searchRequest?.abort();
   searchRequest = null;
-  catalogQuery.value = "";
-  searchQuantity.value = "1";
   searchResults.replaceChildren();
   showStatus(catalogStatus, "");
+}
+
+function clearSearch() {
+  clearSearchResults();
+  catalogQuery.value = "";
+  searchQuantity.value = "1";
 }
 
 async function startSession() {
@@ -498,13 +507,12 @@ function renderSearch(products) {
 }
 
 async function searchCatalog() {
-  window.clearTimeout(searchTimer);
-  searchRequest?.abort();
-  searchRequest = null;
-  searchResults.replaceChildren();
+  clearSearchResults();
   const query = catalogQuery.value.trim();
-  if (!canEdit() || !query) {
-    showStatus(catalogStatus, "");
+  if (!query) return;
+  if (!canEdit()) {
+    // Таймер сработал во время покупки. При возврате к этому визиту продолжим поиск.
+    searchDeferred = true;
     return;
   }
   const request = new AbortController();
@@ -514,12 +522,13 @@ async function searchCatalog() {
   try {
     const params = new URLSearchParams({ q: query, limit: "20" });
     const { data } = await requestJson(`/api/catalog/search?${params}`, { signal: request.signal });
-    if (request !== searchRequest || !canEdit()) return;
+    // Во время покупки результаты видны, но кнопки заблокированы до ответа.
+    if (request !== searchRequest) return;
     if (!Array.isArray(data) || !data.every(validProduct)) throw new Error("Некорректный ответ поиска.");
     renderSearch(data);
     showStatus(catalogStatus, data.length ? `Найдено позиций: ${data.length}` : "Ничего не нашли. Попробуйте другое название.");
   } catch (error) {
-    if (request === searchRequest && canEdit()) showStatus(catalogStatus, "Поиск недоступен. Попробуйте ещё раз.", "error");
+    if (request === searchRequest) showStatus(catalogStatus, "Поиск недоступен. Попробуйте еще раз.", "error");
   } finally {
     window.clearTimeout(timeout);
     if (request === searchRequest) searchRequest = null;
@@ -572,15 +581,12 @@ async function completePurchase(event) {
   } finally {
     busy = false;
     updateCart();
+    if (searchDeferred && canEdit()) searchCatalog();
   }
 }
 
 catalogQuery.addEventListener("input", () => {
-  window.clearTimeout(searchTimer);
-  searchRequest?.abort();
-  searchRequest = null;
-  searchResults.replaceChildren();
-  showStatus(catalogStatus, "");
+  clearSearchResults();
   if (catalogQuery.value.trim()) searchTimer = window.setTimeout(searchCatalog, 250);
 });
 catalogForm.addEventListener("submit", event => {
@@ -590,23 +596,39 @@ catalogForm.addEventListener("submit", event => {
 purchaseForm.addEventListener("submit", completePurchase);
 restartButton.addEventListener("click", startSession);
 
+const milkIcon = ["milk", /молоч|молок|кефир|йогурт|сметан|творог|сливк/, "M8 3h7v4l3 4v10H6V11l2-4z M8 7h7 M6 13h12m-12 4h12"];
 const iconShapes = [
-  ["cheese", /сыр(?!ой|ая|ое|окопч)|моцарелл|пармезан/, "M3 11 15 5l6 5-18 2v7h18v-9 M7 15h1m6 1h1m2-3h1"],
+  ["cheese", /сыр(?:а|ы|ом|ный)?(?![а-я])|моцарелл|пармезан/, "M3 11 15 5l6 5-18 2v7h18v-9 M7 15h1m6 1h1m2-3h1"],
   ["coffee", /кофе|чай|какао/, "M4 9h12v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z M16 10h2a3 3 0 0 1 0 6h-2 M7 6l1-2m4 2 1-2"],
   ["egg", /яйц|яич/, "M19 15c0 4-3 6-7 6s-7-2-7-6S9 3 12 3s7 8 7 12Z"],
-  ["meat", /мяс|фарш|куриц|говя|свинин|индейк|колбас|котлет|птиц/, "M4 12c-1-5 4-9 10-8 7 1 9 6 6 10-2 2-4 2-5 4-4 5-10 2-11-2z M8 10c0-3 5-4 7-2s0 4-3 4-4 0-4-2Z"],
+  ["meat", /мяс|фарш|куриц|говя|свин|индейк|колбас|котлет|птиц/, "M4 12c-1-5 4-9 10-8 7 1 9 6 6 10-2 2-4 2-5 4-4 5-10 2-11-2z M8 10c0-3 5-4 7-2s0 4-3 4-4 0-4-2Z"],
   ["bread", /хлеб|выпеч|батон|булоч|круассан|пекар/, "M5 11c-4-3 0-7 4-6 2-2 5-2 7 0 5 0 7 4 3 7v7H5z M8 9l2-2m2 3 2-2"],
-  ["vegetable", /овощ|морков|огур|томат|карто|капуст|помидор|кабач/, "M5 20c-1-1 5-13 9-13 3 0 5 3 3 5L5 20Z M15 7l1-4m1 5 4-3 M10 12l2 2"],
+  ["vegetable", /овощ|морков|(?:^|[^а-я])(?:огур|томат)|карто|капуст|помидор|кабач/, "M5 20c-1-1 5-13 9-13 3 0 5 3 3 5L5 20Z M15 7l1-4m1 5 4-3 M10 12l2 2"],
   ["fruit", /фрукт|яблок|банан|груш|ягод|апельсин|мандарин/, "M12 8c-5-4-10 0-8 6 1 4 4 8 8 5 4 3 7-1 8-5 2-6-3-10-8-6Z M12 8c0-4 2-5 5-5-1 3-3 4-5 5Z"],
-  ["milk", /молоч|молок|кефир|йогурт|сметан|творог|сливк/, "M8 3h7v4l3 4v10H6V11l2-4z M8 7h7 M6 13h12m-12 4h12"],
+  milkIcon,
   ["drink", /напит|сок|вода|газиров|лимонад/, "M5 7h14l-2 14H7z M12 14l3-10h4 M6 11h12"],
-  ["grocery", /бакале|круп|рис|греч|макарон|мука|спагетти|овсян/, "M6 4h12l-1 4 2 11-2 2H7l-2-2L7 8z M7 8h10 M10 15l4-3m-3 6 4-3"],
+  ["grocery", /бакале|(?:^|[^а-я])(?:круп[аы]?(?![а-я])|рис)|греч|макарон|мука|спагетти|овсян/, "M6 4h12l-1 4 2 11-2 2H7l-2-2L7 8z M7 8h10 M10 15l4-3m-3 6 4-3"],
 ];
 const neutralIcon = ["other", null, "m3 8 9-5 9 5-9 5-9-5Zm0 0v9l9 5 9-5V8m-9 5v9"];
 
-function productIcon(product) {
+function selectIconShape(product) {
+  const petFood = /(?:^|[^а-я])корма?(?![а-я])/i;
+  if (petFood.test(product.category) || petFood.test(product.sku_name)) return neutralIcon;
+
   const match = text => iconShapes.find(([, pattern]) => pattern.test(text.toLowerCase().replaceAll("ё", "е")));
-  const [name, , shape] = match(product.sku_name) || match(product.category) || neutralIcon;
+  const dairy = /(?:^|[^а-я])(?:(?:био)?йогурты?|сырок|сырки|сырков|творог|творожок)(?![а-я])/i;
+  const category = match(product.category);
+  if (dairy.test(product.category)) return milkIcon;
+  if ((!category || category === milkIcon) && dairy.test(product.sku_name)) {
+    // У сыра и выпечки молочный продукт в названии может обозначать вкус.
+    const beforeDairy = match(product.sku_name.split(dairy)[0]);
+    if (!["cheese", "bread"].includes(beforeDairy?.[0])) return milkIcon;
+  }
+  return match(product.sku_name) || category || neutralIcon;
+}
+
+function productIcon(product) {
+  const [name, , shape] = selectIconShape(product);
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute("class", "product-icon");
   svg.setAttribute("viewBox", "0 0 24 24");
@@ -666,7 +688,7 @@ async function profileStep(profile, position) {
   return result;
 }
 
-function draftDifference(before, after) {
+function draftDifference(before, after, explainInterval = false) {
   const old = new Map(before.map(item => [item.sku, item]));
   const next = new Map(after.map(item => [item.sku, item]));
   const added = after.filter(item => !old.has(item.sku));
@@ -677,7 +699,10 @@ function draftDifference(before, after) {
   if (removed.length) parts.push("Больше нет: " + removed.map(item => item.sku_name).join(", "));
   if (changed.length) parts.push("Другое количество: " + changed.map(item =>
     `${item.sku_name} (${old.get(item.sku).recommended_qty} → ${item.recommended_qty})`).join(", "));
-  return parts.length ? parts.join(". ") + "." : "Состав и количество совпали.";
+  if (parts.length) return parts.join(". ") + ".";
+  const hint = explainInterval ?
+    " При разных интервалах модель time_decay может предложить те же товары. Попробуйте «Одна база, разные добавки»." : "";
+  return "Состав и количество совпали." + hint;
 }
 
 async function regularProfile() {
@@ -701,7 +726,7 @@ async function showProfile(profile, position) {
   document.querySelector("#player-title").textContent = profile.title;
   const gap = data.history_summary.at(-1)?.days_passed;
   document.querySelector("#player-gap").textContent = gap === undefined ? "Первый визит профиля." :
-    `С предыдущей покупки прошло ${dayFormat.format(gap)} дн.`;
+    `С предыдущего визита прошло ${dayFormat.format(gap)} дн.`;
   document.querySelector("#player-delta").textContent = previous ? draftDifference(previous.draft, data.draft) :
     "У этого визита ещё нет предыдущего черновика для сравнения.";
   showStatus(sessionStatus, `Визит из истории профиля · шаг ${position + 1} из ${profile.visits.length}`, "success");
@@ -752,10 +777,12 @@ async function compareVisits(byDays) {
     baskets.map(items => `Добавка: ${items[1].sku_name}`);
   const grid = element("div", "comparison-grid");
   results.forEach(({ data }, i) => grid.append(comparisonCard(names[i], baskets[i], data, days[i])));
+  const explainInterval = byDays && results.every(({ data }) => data.model_telemetry.model_version === "time_decay");
+  const difference = draftDifference(results[0].data.draft, results[1].data.draft, explainInterval);
   resetScenarioView();
   comparison.replaceChildren(element("h3", "", byDays ? "Одна покупка, два интервала" : "Один интервал, две покупки"),
     element("p", "section-hint", `${profile.title} · Общая исходная дата: ${dateLabel(first.current_virtual_date)}`),
-    grid, element("p", "inline-status", draftDifference(results[0].data.draft, results[1].data.draft)));
+    grid, element("p", "inline-status", difference));
   comparison.hidden = false;
   acceptSession(results[1].data, results[1].headers);
   showStatus(sessionStatus, `Открыт второй вариант: ${names[1]}.`, "success");

@@ -165,6 +165,10 @@ class DemoApiTests(unittest.TestCase):
         self.assertEqual(headers["x-model-source"], "demo")
         self.assertEqual(headers["x-train-source"], "empty")
         self.assertTrue(all(row["reason_tag"] == "model_score" for row in first["explore"]))
+        for item in first["explore"]:
+            self.assertEqual(item["pred_prob"], 0)
+            self.assertIn("из каталога", item["reason_text"])
+            self.assertNotIn("0%", item["reason_text"])
 
     def test_profile_only_uses_earlier_visits(self) -> None:
         """Оставляет пустые визиты и дробный интервал, скрывает текущую и будущую корзины."""
@@ -703,10 +707,10 @@ class DemoApiTests(unittest.TestCase):
         })
         self.assertEqual([row["sku"] for row in later["draft"] + later["explore"]], [1])
 
-    def test_reuses_popularity_until_the_next_training_event(self) -> None:
-        """Разные моменты старта до одного события используют общую статистику."""
+    def test_reuses_popularity_until_the_next_visit_times_out(self) -> None:
+        """Как у U1, ровно через час визит еще открыт, через час и секунду уже закрыт."""
         self.write_daily_train()
-        times = pd.date_range("2026-01-02T07:00:00Z", periods=3, freq="h")
+        times = pd.date_range("2026-01-02T08:59:59Z", periods=3, freq="s")
         with patch.object(pd.Timestamp, "now", side_effect=times), patch.object(
             FeatureStore, "fit", autospec=True, side_effect=FeatureStore.fit
         ) as fit:
@@ -714,6 +718,14 @@ class DemoApiTests(unittest.TestCase):
                 _, start = self.post("init", {})
                 self.assertEqual([row["sku"] for row in start["explore"]], expected)
             self.assertEqual(fit.call_count, 2)
+
+    def test_training_cache_respects_timeout_from_parquet(self) -> None:
+        self.write_daily_train()
+        path = self.personas_path.with_name("events_sessionized.parquet")
+        pd.read_parquet(path).assign(session_gap_minutes=90).to_parquet(path)
+        with patch.object(pd.Timestamp, "now", return_value=pd.Timestamp("2026-01-02T09:15:00Z")):
+            _, start = self.post("init", {})
+        self.assertEqual([row["sku"] for row in start["explore"]], [1])
 
     def test_profile_freezes_popularity_before_the_selected_visit(self) -> None:
         """Даже через общую популярность не видны покупки от выбранного шага и далее."""
@@ -733,6 +745,7 @@ class DemoApiTests(unittest.TestCase):
             "playground_session_id": start["playground_session_id"], "days_passed": 7,
             "items": [{"sku": 1, "qty": 2}],
         })
+        self.assertIn("Оценка модели", later["draft"][0]["reason_text"])
         self.assertEqual([row["sku"] for row in later["draft"] + later["explore"]], [1])
         _, fresh = self.post("init", {})
         self.assertEqual([row["sku"] for row in fresh["explore"]], [1, 2, 3])
@@ -765,20 +778,69 @@ class DemoApiTests(unittest.TestCase):
             _, state = self.post("init", {"persona_id": "p", "visit_index": step})
             self.assertEqual(len(state["draft"]), expected)
 
-    def test_saved_boosting_model_gets_actual_history_depth(self) -> None:
-        """На этапе 8 число завершенных визитов участвует и в самом прогнозе."""
+    def save_history_ranker(self, selected_visits: set[int]) -> None:
+        """Для контрольной модели решение зависит только от глубины истории."""
         train, _, _ = generate_synthetic_benchmark(n_train_sessions=20, n_test_sessions=1)
         train = train.drop(columns=train.filter(regex="^feat_").columns)
-        train["feat_user_history_visits"] = train.index % 4
-        train["target"] = (train["feat_user_history_visits"] >= 2).astype("int8")
+        train["feat_user_history_visits"] = train.index % 6
+        train["target"] = train["feat_user_history_visits"].isin(selected_visits).astype("int8")
         ranker = CartRanker(include_exploration=True, include_collab=True, use_cohort_thresholds=True)
         ranker.fit(train).save(self.personas_path.with_name("cart_ranker.pkl"))
+
+    def test_saved_boosting_model_gets_actual_history_depth(self) -> None:
+        """На этапе 8 число завершенных визитов участвует и в самом прогнозе."""
+        self.save_history_ranker({2, 3, 4, 5})
         self.write_profile()
         _, before = self.post("init", {"persona_id": "p", "visit_index": 2})
         headers, after = self.post("init", {"persona_id": "p", "visit_index": 3})
         self.assertFalse(before["draft"])
         self.assertTrue(after["draft"])
         self.assertEqual(headers["x-features-source"], "full")
+        # У второго визита нет событий в таблице U2, но в профиле он завершен.
+        visits = self.write_profile()["visits"]
+        visits[1]["items"] = []
+        self.write_profile(visits=visits)
+        _, empty_visit = self.post("init", {"persona_id": "p", "visit_index": 3})
+        self.assertTrue(empty_visit["draft"])
+
+    def test_model_counts_distinct_visits_before_and_inside_profile(self) -> None:
+        """Две ранние сессии, один шаг с покупкой и просмотром, затем пустой шаг."""
+        visits = self.write_profile()["visits"]
+        visits[1]["items"] = []
+        self.write_profile(visits=visits)
+        events = pd.DataFrame({
+            "user_client_id": 1, "session_id": [40, 40, 41, 42], "action_family": "view",
+            "action_type": "view", "sku": 101, "search_query": "", "is_cart_add": 0,
+            "timestamp": pd.to_datetime(["2026-01-30 10:00", "2026-01-30 10:05",
+                                         "2026-01-31 10:00", "2026-02-01 10:02"]),
+        })
+        events.to_parquet(self.personas_path.with_name("events_sessionized.parquet"))
+        self.save_history_ranker({2, 4})
+
+        for step, has_draft in ((1, True), (2, False), (3, True)):
+            with self.subTest(step=step):
+                _, state = self.post("init", {"persona_id": "p", "visit_index": step})
+                self.assertEqual(bool(state["draft"]), has_draft)
+
+    def test_visits_with_only_cart_additions_before_profile_count_once(self) -> None:
+        """Ранние добавления учитываются при выборе когорты, но не становятся заказами профиля."""
+        self.write_profile()
+        events = pd.DataFrame({
+            "user_client_id": [1, 1, 1, 1, 2], "session_id": [40, 40, 41, 42, 43],
+            "action_family": "cart", "action_type": "to_cart", "sku": 202,
+            "is_cart_add": 1, "search_query": "",
+            "timestamp": pd.to_datetime(["2026-01-30 10:00", "2026-01-30 10:03", "2026-01-31 10:00",
+                                         "2026-02-01 10:00", "2026-01-31 12:00"]),
+        })
+        events.to_parquet(self.personas_path.with_name("events_sessionized.parquet"))
+        self.save_history_ranker({2})
+        _, start = self.post("init", {"persona_id": "p", "visit_index": 1})
+        self.assertTrue(start["draft"])
+        self.assertEqual(start["history_summary"], [])
+        self.assertTrue(start["model_telemetry"]["is_cold_start"])
+        _, second = self.post("init", {"persona_id": "p", "visit_index": 2})
+        self.assertFalse(second["draft"])
+        self.assertEqual(second["model_telemetry"]["last_visit_hit_rate"], 0.5)
 
     def test_saved_boosting_model_with_incomplete_features(self) -> None:
         """Модель этапа 6 работает с U2 без искусственных сигналов в объяснениях."""

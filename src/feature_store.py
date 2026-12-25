@@ -6,15 +6,19 @@
 from __future__ import annotations
 
 import hashlib
+from itertools import islice
+
 import numpy as np
 import pandas as pd
-from scipy import sparse
 
 from src.contracts import validate_contract
+from src.data_and_personas import build_item_to_item, enrich_catalog, item_neighbor_table, visit_deadlines
 
 _SESSION_KEY = ["session_id", "user_client_id"]
+_SOURCES = frozenset({"habit", "cold", "search", "collab"})
 _DAY = pd.Timedelta(days=1)
 _DTYPES = {
+    "feat_user_history_visits": "int32",
     "sku":"int64", "source_habit":"int8", "source_search":"int8", "source_collab":"int8", "source_cold":"int8",
     "candidate_raw_score":"float32", "is_new_item":"int8", "feat_u2s_last_cart":"int8", "feat_u2s_buy_rate":"float32",
     "feat_u2s_time_decay":"float32", "feat_cycle_days_since_last":"float32", "feat_cycle_avg_interval":"float32",
@@ -40,12 +44,14 @@ class FeatureStore:
         self.default_interval_days = default_interval_days
         self.interest_half_life_days = interest_half_life_days
         self.sku_popularity_: pd.DataFrame | None = None
+        self._last_train_ts = pd.NaT
+        self._train_before: pd.Timestamp | None = None
         self.global_interval_median_: float = default_interval_days
         self.sku_intervals_: pd.Series = pd.Series(dtype="float64")
         self.category_intervals_: pd.Series = pd.Series(dtype="float64")
         self.sku_categories_: pd.Series = pd.Series(dtype="object")
         self.query_index_: pd.DataFrame = pd.DataFrame(columns=["query", "sku"])
-        self.item_neighbors_: pd.DataFrame = pd.DataFrame(columns=["bought_sku", "sku", "collab_score"])
+        self.item_neighbors_ = pd.DataFrame(columns=["sku_a", "sku_b", "cosine"])
         self.category_ids_: pd.Series = pd.Series(dtype="int32")
         self.semantic_ids_: pd.Series = pd.Series(dtype="int32")
 
@@ -53,15 +59,34 @@ class FeatureStore:
     def _stable_id(value: object) -> int:
         return int.from_bytes(hashlib.blake2b(str(value).encode("utf-8"), digest_size=4).digest(), "big") & 0x7fffffff
 
-    def fit(self, train_events_df: pd.DataFrame, sku_catalog_df: pd.DataFrame) -> "FeatureStore":
+    def fit(self, train_events_df: pd.DataFrame, sku_catalog_df: pd.DataFrame, *,
+            before: pd.Timestamp | None = None) -> "FeatureStore":
         """Обучает популярность и интервалы повторных покупок только на train.
+
+        С before берем визиты, у которых к границе уже истек таймаут U1.
+        Без before ожидаем готовый срез завершенных визитов.
 
         Интервал — медиана положительных промежутков между разными корзинами
         одного пользователя с одним SKU. Медиана устойчива к длинным паузам.
         Для нового пользователя используем медиану SKU, затем категории и
         наконец default_interval_days; оценку ограничиваем 2–60 днями.
         """
+        # При ошибке повторного fit нельзя смешивать старую статистику с новой границей.
+        self.sku_popularity_ = None
         validate_contract(train_events_df, "events_sessionized")
+        times = pd.to_datetime(train_events_df["timestamp"], utc=True, format="mixed")
+        if times.isna().any():
+            raise ValueError("Для обучения нужны временные метки всех событий.")
+        self._train_before = None
+        if before is not None:
+            cutoff = pd.to_datetime(before, utc=True)
+            if pd.isna(cutoff):
+                raise ValueError("Для before нужна дата начала оцениваемого периода.")
+            self._train_before = cutoff
+            mask = visit_deadlines(train_events_df, times) < cutoff
+            train_events_df = train_events_df.loc[mask]
+            times = times.loc[mask]
+        self._last_train_ts = times.max()
 
         valid_adds = train_events_df.loc[
             (train_events_df["is_cart_add"] == 1) & train_events_df["sku"].notna(),
@@ -73,7 +98,6 @@ class FeatureStore:
         valid_adds = valid_adds[valid_adds["sku"].isin(catalog_skus)]
 
         # Используем готовые признаки U1 или строим сигнатуры по тому же правилу.
-        from src.data_and_personas import enrich_catalog
         catalog = sku_catalog_df.copy()
         if "category" not in catalog: catalog["category"] = ""
         if "sku_name" not in catalog: catalog["sku_name"] = ""
@@ -103,29 +127,7 @@ class FeatureStore:
             semcol = "semantic_signature" if "semantic_signature" in catalog else "semantic_group"
             self.semantic_ids_ = catalog.set_index("sku")[semcol].fillna("").map(self._stable_id).astype("int32")
 
-        # Разреженная матрица корзина × товар: считаем соседей блоками,
-        # чтобы не строить всю плотную матрицу попарных совпадений.
-        baskets = valid_adds[["user_client_id", "session_id", "sku"]].drop_duplicates()
-        if not baskets.empty:
-            basket_codes, basket_ids = pd.factorize(pd.MultiIndex.from_frame(baskets[["user_client_id", "session_id"]]))
-            sku_codes, sku_ids = pd.factorize(baskets["sku"], sort=True)
-            matrix = sparse.csr_matrix((np.ones(len(baskets), dtype=np.int32), (basket_codes, sku_codes)), shape=(len(basket_ids), len(sku_ids)))
-            counts = np.asarray(matrix.sum(axis=0)).ravel()
-            blocks = []
-            for start in range(0, len(sku_ids), 256):
-                stop = min(start + 256, len(sku_ids))
-                similarities = (matrix[:, start:stop].T @ matrix).tocoo()
-                left = similarities.row + start
-                right = similarities.col
-                mask = (similarities.data >= 2) & (left != right)
-                left, right, pair_counts = left[mask], right[mask], similarities.data[mask]
-                if len(left):
-                    block = pd.DataFrame({"bought_sku": sku_ids.take(left), "sku": sku_ids.take(right), "collab_score": pair_counts / np.sqrt(counts[left] * counts[right])})
-                    block = block.sort_values(["bought_sku", "collab_score", "sku"], ascending=[True, False, True]).groupby("bought_sku", sort=False).head(20)
-                    blocks.append(block)
-            self.item_neighbors_ = pd.concat(blocks, ignore_index=True) if blocks else pd.DataFrame(columns=["bought_sku", "sku", "collab_score"])
-        else:
-            self.item_neighbors_ = pd.DataFrame(columns=["bought_sku", "sku", "collab_score"])
+        self.item_neighbors_ = item_neighbor_table(build_item_to_item(valid_adds, catalog))
 
         # Поисковый индекс строим только при fit: пары запрос–товар в train и
         # отдельные слова названий каталога. До 20 SKU на запрос.
@@ -160,7 +162,7 @@ class FeatureStore:
             self.sku_categories_ = pd.Series(dtype="object")
         purchases = valid_adds.copy()
         purchases["timestamp"] = pd.to_datetime(purchases["timestamp"], utc=True, format="mixed")
-        purchases = purchases.groupby(["user_client_id", "sku", "session_id"], as_index=False)["timestamp"].min()
+        purchases = purchases.groupby(["user_client_id", "sku", "session_id"], as_index=False, observed=True)["timestamp"].min()
         purchases = purchases.sort_values(["user_client_id", "sku", "timestamp"])
         purchases["interval"] = purchases.groupby(["user_client_id", "sku"])["timestamp"].diff().dt.total_seconds() / 86400
         gaps = purchases.loc[purchases["interval"] > 0].copy()
@@ -170,7 +172,8 @@ class FeatureStore:
             self.category_intervals_ = gaps.groupby("category")["interval"].median().clip(2, 60)
 
         if len(valid_adds) > 0:
-            counts = valid_adds["sku"].value_counts()
+            # При равных частотах сохраняем порядок SKU, заданный groupby.
+            counts = valid_adds.groupby("sku").size().sort_values(ascending=False, kind="stable")
             max_cnt = max(int(counts.max()), 1)
             pop_df = pd.DataFrame(
                 {
@@ -181,16 +184,34 @@ class FeatureStore:
         else:
             pop_df = pd.DataFrame(
                 {
-                    "sku": sku_catalog_df["sku"].astype("int64").to_numpy(),
+                    "sku": sku_catalog_df["sku"].astype("int64").sort_values().to_numpy(),
                     "feat_sku_popularity": np.float32(0.0),
                 }
             )
 
-        self.sku_popularity_ = pop_df.sort_values(
-            by=["feat_sku_popularity", "sku"],
-            ascending=[False, True],
-        ).reset_index(drop=True)
+        self.sku_popularity_ = pop_df
         return self
+
+    def _collab_candidates(self, bought: pd.DataFrame, current_skus: set[int]) -> pd.DataFrame:
+        """До 20 доступных новинок на купленный SKU и до 25 на весь визит."""
+        rows = []
+        # У каждого SKU непрерывный диапазон соседей без отдельных Python-объектов на каждую связь.
+        sources = self.item_neighbors_["sku_a"].to_numpy()
+        neighbors = self.item_neighbors_["sku_b"].to_numpy()
+        cosine = self.item_neighbors_["cosine"].to_numpy()
+        histories = bought.groupby(_SESSION_KEY, sort=False)["sku"].agg(set).reset_index()
+        for session, user, known in histories.itertuples(index=False, name=None):
+            scores: dict[int, float] = {}
+            for source in known:
+                start = sources.searchsorted(source)
+                end = sources.searchsorted(source, side="right")
+                available = ((sku, score) for sku, score in zip(neighbors[start:end], cosine[start:end])
+                             if sku in current_skus and sku not in known)
+                for sku, score in islice(available, 20):
+                    scores[sku] = max(score, scores.get(sku, 0.0))
+            strongest = sorted(scores.items(), key=lambda pair: (-pair[1], pair[0]))[:25]
+            rows.extend((session, user, sku, score) for sku, score in strongest)
+        return pd.DataFrame(rows, columns=[*_SESSION_KEY, "sku", "collab_score"])
 
     def build_offline_dataset(
         self,
@@ -199,12 +220,18 @@ class FeatureStore:
         sku_catalog_df: pd.DataFrame,
         targets_df: pd.DataFrame | None = None,
         top_k: int = 80,
+        *,
+        sources: set[str] | frozenset[str] = _SOURCES,
     ) -> pd.DataFrame:
         """
         Формирует матрицу кандидатов и признаков по контракту п. 3.2 строго без утечки будущего.
+        sources ограничивает отбор и ранжирование. Для оценки новинок всегда сохраняем
+        фактическую историю просмотров и поиска у отобранных товаров.
         """
         if self.sku_popularity_ is None:
             raise RuntimeError("FeatureStore не обучен. Сначала вызовите fit().")
+        if not isinstance(sources, (set, frozenset)) or not sources or not sources <= _SOURCES:
+            raise ValueError("Передайте множество источников из habit, cold, search, collab.")
 
         if historical_events_df.empty:
             historical_events_df = historical_events_df.reindex(columns=list(dict.fromkeys([*historical_events_df.columns, "user_client_id", "session_id", "timestamp", "sku", "is_cart_add", "action_type", "action_family", "search_query"])))
@@ -221,7 +248,25 @@ class FeatureStore:
             .drop_duplicates(_SESSION_KEY)
             .copy()
         )
+        # На pandas 2 группировка категорий создает и несуществующие пары пользователь-визит.
+        for key in _SESSION_KEY:
+            if isinstance(sessions[key].dtype, pd.CategoricalDtype):
+                sessions[key] = sessions[key].astype(sessions[key].cat.categories.dtype)
         sessions["session_start_ts"] = pd.to_datetime(sessions["session_start_ts"], utc=True, format="mixed")
+        if sessions["session_start_ts"].isna().any():
+            raise ValueError("Для каждого визита нужно время начала.")
+        start = sessions["session_start_ts"].min()
+        if ((self._train_before is not None and self._train_before > start)
+                or (pd.notna(self._last_train_ts) and self._last_train_ts >= start)):
+            raise ValueError("Обучите FeatureStore.fit с before до начала первого оцениваемого визита.")
+
+        # У профиля одно время на корзину. Учитываем и визиты без покупок.
+        history = historical_events_df[[*_SESSION_KEY, "timestamp"]].copy()
+        history["timestamp"] = pd.to_datetime(history["timestamp"], utc=True, format="mixed")
+        starts = history.groupby(_SESSION_KEY, as_index=False, observed=True).agg(visit_start=("timestamp", "min"))
+        visits = sessions.merge(starts.drop(columns="session_id"), on="user_client_id", how="inner")
+        past = visits.loc[visits["visit_start"] < visits["session_start_ts"]]
+        history_visit_counts = past.groupby(_SESSION_KEY).size().rename("feat_user_history_visits")
 
         # Отбираем только исторические добавления в корзину строго до начала целевой сессии
         adds = historical_events_df.loc[
@@ -231,6 +276,9 @@ class FeatureStore:
         adds["sku"] = adds["sku"].astype("int64")
         adds = adds.loc[adds["sku"].isin(sku_catalog_df["sku"].dropna())]
         adds["timestamp"] = pd.to_datetime(adds["timestamp"], utc=True, format="mixed")
+        # Проверяем время самого добавления до замены его временем начала визита.
+        adds = adds.groupby([*_SESSION_KEY, "sku"], as_index=False, observed=True)["timestamp"].min()
+        adds = adds.merge(starts, on=_SESSION_KEY, how="left")
 
         hist = sessions.merge(
             adds.rename(columns={"session_id": "hist_session_id"}),
@@ -238,11 +286,12 @@ class FeatureStore:
             how="inner",
         )
         hist = hist[hist["timestamp"] < hist["session_start_ts"]].copy()
+        hist["timestamp"] = hist.pop("visit_start")
 
         # 1. Расчет пользовательских профильных признаков (средний размер корзины и число визитов)
         if len(hist) > 0:
             sess_sizes = (
-                hist.groupby([*_SESSION_KEY, "hist_session_id"], as_index=False)["sku"]
+                hist.groupby([*_SESSION_KEY, "hist_session_id"], as_index=False, observed=True)["sku"]
                 .nunique()
                 .rename(columns={"sku": "cart_size"})
             )
@@ -255,7 +304,7 @@ class FeatureStore:
             )
             cat_visits = hist[[*_SESSION_KEY, "hist_session_id", "sku"]].drop_duplicates().copy()
             cat_visits["category"] = cat_visits["sku"].map(self.sku_categories_)
-            cat_counts = cat_visits.groupby([*_SESSION_KEY, "hist_session_id", "category"], as_index=False)["sku"].nunique()
+            cat_counts = cat_visits.groupby([*_SESSION_KEY, "hist_session_id", "category"], as_index=False, observed=True)["sku"].nunique()
             cat_counts["multiple"] = cat_counts["sku"].ge(2).astype("int8")
             cooccurrence = cat_counts.groupby([*_SESSION_KEY, "category"], as_index=False)["multiple"].mean().rename(columns={"multiple":"feat_u2s_category_cooccurrence"})
             last_session = hist.sort_values("timestamp").drop_duplicates(_SESSION_KEY, keep="last")[[*_SESSION_KEY, "hist_session_id"]].rename(columns={"hist_session_id":"last_hist_session_id"})
@@ -284,7 +333,7 @@ class FeatureStore:
                 u2s["buy_sessions"] / np.maximum(u2s["user_total_sessions"], 1)
             ).clip(0.01, 1.0)
 
-            visits = hist.groupby([*_SESSION_KEY, "sku", "hist_session_id"], as_index=False)["timestamp"].min()
+            visits = hist.groupby([*_SESSION_KEY, "sku", "hist_session_id"], as_index=False, observed=True)["timestamp"].min()
             visits = visits.sort_values([*_SESSION_KEY, "sku", "timestamp"])
             visits["gap"] = visits.groupby([*_SESSION_KEY, "sku"])["timestamp"].diff().dt.total_seconds() / 86400
             personal = visits.loc[visits["gap"] > 0].groupby([*_SESSION_KEY, "sku"], as_index=False)["gap"].median()
@@ -333,6 +382,9 @@ class FeatureStore:
         # 2. Генератор популярности / холодного старта (добивает пул кандидатов до top_k)
         current_skus = set(sku_catalog_df["sku"].dropna().astype("int64"))
         top_pop = self.sku_popularity_.loc[self.sku_popularity_["sku"].isin(current_skus)].head(top_k).copy()
+        if "cold" not in sources:
+            top_pop = top_pop.iloc[:0]
+        top_pop["_source_rank"] = top_pop.index
         cold_cands = sessions[_SESSION_KEY].merge(top_pop, how="cross")
         cold_cands = cold_cands.merge(
             user_stats[[*_SESSION_KEY, "feat_user_avg_cart_size"]],
@@ -363,7 +415,7 @@ class FeatureStore:
 
         all_cands = (
             pd.concat([habit_cands, cold_cands], ignore_index=True)
-            if len(habit_cands) > 0
+            if "habit" in sources and len(habit_cands) > 0
             else cold_cands
         )
 
@@ -401,23 +453,22 @@ class FeatureStore:
             interest["days"] = (interest["session_start_ts"] - interest["timestamp"]).dt.total_seconds() / 86400
             istats = interest.groupby([*_SESSION_KEY, "sku"], as_index=False).agg(
                 feat_u2s_view_count=("view", "sum"), feat_u2s_search_hits=("is_search", "sum"), feat_u2s_days_since_view=("days", "min"))
+        else:
+            istats = pd.DataFrame(columns=[*_SESSION_KEY, "sku", "feat_u2s_view_count", "feat_u2s_search_hits", "feat_u2s_days_since_view"])
+        if "search" in sources and not istats.empty:
             new_interest = istats[[*_SESSION_KEY, "sku", "feat_u2s_days_since_view"]].merge(user_stats[[*_SESSION_KEY, "feat_user_avg_cart_size"]], on=_SESSION_KEY, how="left")
             new_interest["feat_user_avg_cart_size"] = new_interest["feat_user_avg_cart_size"].fillna(4.0)
             interest_score = 0.40 + 0.09 * np.exp2(-new_interest.pop("feat_u2s_days_since_view") / max(self.interest_half_life_days, 1e-6))
             new_interest = new_interest.assign(candidate_raw_score=interest_score, source_habit=np.int8(0), source_search=np.int8(1), source_collab=np.int8(0), source_cold=np.int8(0), is_new_item=np.int8(1), feat_u2s_last_cart=np.int8(0), feat_u2s_buy_rate=0.0, feat_u2s_time_decay=0.0, feat_cycle_days_since_last=999.0, feat_cycle_maturity=0.0)
             new_interest["feat_cycle_avg_interval"] = new_interest["sku"].map(self.sku_intervals_).fillna(new_interest["sku"].map(self.sku_categories_).map(self.category_intervals_)).fillna(self.default_interval_days).clip(2, 60)
             all_cands = pd.concat([all_cands, new_interest], ignore_index=True)
-        else:
-            istats = pd.DataFrame(columns=[*_SESSION_KEY, "sku", "feat_u2s_view_count", "feat_u2s_search_hits", "feat_u2s_days_since_view"])
 
         # Находим товары, которые часто встречались с прошлыми покупками.
-        bought = hist[[*_SESSION_KEY, "sku"]].drop_duplicates().rename(columns={"sku":"bought_sku"})
-        collab = bought.merge(self.item_neighbors_, on="bought_sku", how="inner")
-        collab = collab.loc[collab["sku"].isin(current_skus)]
+        bought = hist[[*_SESSION_KEY, "sku"]].drop_duplicates()
+        collab = self._collab_candidates(bought, current_skus) if "collab" in sources else pd.DataFrame()
         if not collab.empty:
-            collab = collab.groupby([*_SESSION_KEY, "sku"], as_index=False)["collab_score"].max()
-            collab = collab.sort_values([*_SESSION_KEY, "collab_score", "sku"], ascending=[True, True, False, True]).groupby(_SESSION_KEY, sort=False).head(25)
             new_collab = collab[[*_SESSION_KEY, "sku"]].merge(user_stats[[*_SESSION_KEY, "feat_user_avg_cart_size"]], on=_SESSION_KEY, how="left")
+            new_collab["_source_rank"] = new_collab.groupby(_SESSION_KEY, sort=False).cumcount()
             new_collab["feat_user_avg_cart_size"] = new_collab["feat_user_avg_cart_size"].fillna(4.0)
             new_collab = new_collab.assign(candidate_raw_score=0.46, source_habit=np.int8(0), source_search=np.int8(0), source_collab=np.int8(1), source_cold=np.int8(0), is_new_item=np.int8(1), feat_u2s_last_cart=np.int8(0), feat_u2s_buy_rate=0.0, feat_u2s_time_decay=0.0, feat_cycle_days_since_last=999.0, feat_cycle_maturity=0.0)
             new_collab["feat_cycle_avg_interval"] = new_collab["sku"].map(self.sku_intervals_).fillna(new_collab["sku"].map(self.sku_categories_).map(self.category_intervals_)).fillna(self.default_interval_days).clip(2, 60)
@@ -431,11 +482,15 @@ class FeatureStore:
             ascending=[True, True, True, False, True],
         ).drop_duplicates(subset=[*_SESSION_KEY, "sku"], keep="first")
 
+        if "habit" not in sources:
+            all_cands = all_cands.merge(bought.assign(_known=True), on=[*_SESSION_KEY, "sku"], how="left")
+            all_cands["is_new_item"] = all_cands.pop("_known").isna().astype("int8")
+
         all_cands = all_cands.merge(istats, on=[*_SESSION_KEY, "sku"], how="left")
         all_cands = all_cands.merge(cold_origin, on=[*_SESSION_KEY, "sku"], how="left")
         all_cands["source_cold"] = all_cands.pop("_cold_origin").fillna(0).astype("int8")
         has_interest = all_cands["feat_u2s_days_since_view"].notna()
-        all_cands["source_search"] = has_interest.astype("int8")
+        all_cands["source_search"] = (has_interest & ("search" in sources)).astype("int8")
         all_cands["feat_u2s_view_count"] = pd.to_numeric(all_cands["feat_u2s_view_count"]).fillna(0).astype("int32")
         all_cands["feat_u2s_search_hits"] = pd.to_numeric(all_cands["feat_u2s_search_hits"]).fillna(0).astype("int32")
         all_cands["feat_u2s_days_since_view"] = pd.to_numeric(all_cands["feat_u2s_days_since_view"]).fillna(999.0).astype("float32")
@@ -448,15 +503,18 @@ class FeatureStore:
         all_cands = all_cands.merge(cooccurrence, on=[*_SESSION_KEY, "category"], how="left").drop(columns="category")
         all_cands["feat_u2s_category_cooccurrence"] = pd.to_numeric(all_cands["feat_u2s_category_cooccurrence"]).fillna(0).astype("float32")
 
+        # Одинаковые баллы после отсечения сохраняют исходный порядок источника.
         all_cands = all_cands.sort_values(
-            by=[*_SESSION_KEY, "candidate_raw_score", "sku"],
-            ascending=[True, True, False, True],
-        )
+            by=[*_SESSION_KEY, "candidate_raw_score", "_source_rank", "sku"],
+            ascending=[True, True, False, True, True],
+        ).drop(columns="_source_rank")
         all_cands = all_cands[all_cands.groupby(_SESSION_KEY, sort=False).cumcount() < top_k].copy()
 
         # Присоединяем глобальную популярность SKU и контекст сессии (выходной день)
         all_cands = all_cands.merge(self.sku_popularity_, on="sku", how="left")
         all_cands["feat_sku_popularity"] = all_cands["feat_sku_popularity"].fillna(0.0)
+        all_cands = all_cands.join(history_visit_counts, on=_SESSION_KEY)
+        all_cands["feat_user_history_visits"] = all_cands["feat_user_history_visits"].fillna(0).astype("int32")
 
         sess_ctx = sessions[[*_SESSION_KEY, "session_start_ts"]].copy()
         sess_ctx["feat_ctx_is_weekend"] = (

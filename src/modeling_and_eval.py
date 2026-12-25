@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import pickle
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,10 @@ from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.isotonic import IsotonicRegression
 from sklearn.metrics import brier_score_loss
 
-from src.contracts import FEATURE_PREFIXES, generate_synthetic_benchmark, validate_contract
+from src.contracts import CONTRACT_SCHEMAS, FEATURE_PREFIXES, generate_synthetic_benchmark, validate_contract
+
+_SESSION_KEY = ["session_id", "user_client_id"]
+_FEATURE_SCHEMA_VERSION = 1  # У знакомых товаров feat_u2s_collab_score равен нулю.
 
 _BASE_CYCLE_FEATURES: tuple[str, ...] = (
     "feat_u2s_last_cart",
@@ -38,9 +42,25 @@ _EXPLORATION_ONLY_FEATURES: tuple[str, ...] = (
 )
 
 
+def _collab_only(df: pd.DataFrame) -> np.ndarray:
+    return df["source_collab"].eq(1).to_numpy() & df["source_search"].eq(0).to_numpy()
+
+
+def _visit_counts(history_visits: pd.Series) -> np.ndarray:
+    message = "В feat_user_history_visits нужны целые неотрицательные числа для каждого визита."
+    dtype = history_visits.dtype
+    numeric = pd.api.types.is_integer_dtype(dtype) or pd.api.types.is_float_dtype(dtype)
+    if not history_visits.empty and not numeric:
+        raise ValueError(message)
+    visits = history_visits.to_numpy(dtype=np.float64, na_value=np.nan)
+    if not np.isfinite(visits).all() or (visits < 0).any() or (visits != np.floor(visits)).any():
+        raise ValueError(message)
+    return visits
+
+
 def assign_user_cohort(history_visits: pd.Series) -> pd.Series:
     """Разбивает пользователей на когорты активности: Cold (0-1), Warm (2-5), Heavy (6+)."""
-    v = pd.to_numeric(history_visits, errors="coerce").fillna(0)
+    v = _visit_counts(history_visits)
     return pd.Series(
         np.where(v <= 1, "Cold (0–1)", np.where(v <= 5, "Warm (2–5)", "Heavy (6+)")),
         index=history_visits.index,
@@ -50,7 +70,7 @@ def assign_user_cohort(history_visits: pd.Series) -> pd.Series:
 class CartRanker:
     """
     Полная 8-этапная эволюция алгоритма формирования черновика корзины:
-      1. last_cart (fixed_k=6)
+      1. last_cart (последняя непустая корзина, fixed_k=6)
       2. time_decay (fixed_k=6)
       3. ml_boosting (fixed_k=6, циклы потребления)
       4. ml_boosting (dynamic_utility)
@@ -144,13 +164,11 @@ class CartRanker:
 
             fit_df = train_features_df
             cal_df = val_features_df
-            # Если включена калибровка, но val_features_df не передан, выделяем внутренний 20% срез по сессиям
+            # Номер сессии может повторяться у разных пользователей. Для калибровки берем 20% целых визитов.
             if self.use_calibration and cal_df is None:
-                uniq_sessions = np.array(sorted(train_features_df["session_id"].astype(str).unique()))
-                if len(uniq_sessions) >= 10:
-                    cut = int(len(uniq_sessions) * 0.8)
-                    val_ids = set(uniq_sessions[cut:])
-                    mask_val = train_features_df["session_id"].astype(str).isin(val_ids)
+                visits = train_features_df.groupby(_SESSION_KEY, sort=True, observed=True, dropna=False)
+                if visits.ngroups >= 10:
+                    mask_val = visits.ngroup() >= int(visits.ngroups * 0.8)
                     fit_df = train_features_df.loc[~mask_val]
                     cal_df = train_features_df.loc[mask_val]
 
@@ -173,6 +191,7 @@ class CartRanker:
                     iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
                     iso.fit(raw_val, y_val)
                     self.calibrator_ = iso
+            self.feature_schema_version_ = _FEATURE_SCHEMA_VERSION
         else:
             self.is_fitted_ = True
 
@@ -180,11 +199,12 @@ class CartRanker:
 
     def _predict_raw_scores(self, df: pd.DataFrame, apply_calibrator: bool = True) -> np.ndarray:
         if self.model_type == "last_cart":
-            if "feat_u2s_last_cart" in df.columns:
-                base = df["feat_u2s_last_cart"].fillna(0).to_numpy(dtype=np.float32)
-                tie = df.get("feat_u2s_buy_rate", pd.Series(0.0, index=df.index)).fillna(0.0).to_numpy()
-                return np.clip(0.75 * base + 0.24 * tie, 0.0, 1.0).astype(np.float32)
-            return np.clip(df["candidate_raw_score"].to_numpy(dtype=np.float32), 0.0, 1.0)
+            if "feat_u2s_last_cart" not in df:
+                raise ValueError("Для повтора корзины нужен feat_u2s_last_cart.")
+            # Частота задает порядок только внутри последней непустой корзины.
+            base = df["feat_u2s_last_cart"].eq(1).fillna(False).to_numpy(dtype=np.float32)
+            tie = df.get("feat_u2s_buy_rate", pd.Series(0.0, index=df.index)).fillna(0.0).clip(0, 1)
+            return base * (0.75 + 0.24 * tie.to_numpy(dtype=np.float32))
 
         if self.model_type == "time_decay":
             if "feat_u2s_time_decay" in df.columns and "feat_u2s_buy_rate" in df.columns:
@@ -196,38 +216,51 @@ class CartRanker:
         if self.model_type == "ml_boosting":
             if not self.is_fitted_ or self.model_ is None:
                 raise RuntimeError("Модель не обучена. Сначала вызовите fit().")
+            if df.empty:
+                return np.empty(0, dtype=np.float32)
             probs = self.model_.predict_proba(self._build_feature_matrix(df))[:, 1]
             if apply_calibrator and self.calibrator_ is not None:
                 probs = self.calibrator_.predict(probs)
-
-            is_new = df["is_new_item"].to_numpy() == 1 if "is_new_item" in df.columns else np.zeros(len(df), dtype=bool)
-            if not self.include_exploration and not self.include_collab:
-                probs = np.where(is_new, probs * 0.20, probs)
-            elif self.include_exploration and not self.include_collab:
-                has_collab_only = (
-                    (df["source_collab"].to_numpy() == 1) & (df["source_search"].to_numpy() == 0)
-                    if ("source_collab" in df.columns and "source_search" in df.columns)
-                    else np.zeros(len(df), dtype=bool)
-                )
-                probs = np.where(is_new & has_collab_only, probs * 0.22, probs)
-            return np.clip(probs, 0.0, 1.0).astype(np.float32)
+            return probs
 
         raise ValueError(f"Неизвестный тип модели: '{self.model_type}'.")
+
+    def _apply_new_item_penalty(self, df: pd.DataFrame, probs: np.ndarray) -> np.ndarray:
+        if self.model_type != "ml_boosting" or df.empty:
+            return probs
+        is_new = df["is_new_item"].to_numpy() == 1
+        if not self.include_exploration and not self.include_collab:
+            probs = np.where(is_new, probs * 0.20, probs)
+        elif self.include_exploration and not self.include_collab:
+            probs = np.where(is_new & _collab_only(df), probs * 0.22, probs)
+        return np.clip(probs, 0.0, 1.0).astype(np.float32)
 
     def _apply_substitute_filter(self, df: pd.DataFrame) -> pd.Series:
         if "feat_sku_semantic_group" not in df.columns:
             return pd.Series(False, index=df.index)
-        dup_in_sem = df.duplicated(subset=["session_id", "feat_sku_semantic_group"], keep="first")
+        dup_in_sem = df.duplicated(subset=[*_SESSION_KEY, "feat_sku_semantic_group"], keep="first")
         if "feat_u2s_category_cooccurrence" in df.columns:
             low_cooc = df["feat_u2s_category_cooccurrence"].fillna(0.0) < self.substitute_cooc_threshold
         else:
             low_cooc = pd.Series(True, index=df.index)
         return dup_in_sem & low_cooc
 
-    def predict_and_size(self, features_df: pd.DataFrame, apply_calibrator: bool = True) -> pd.DataFrame:
+    def predict_and_size(
+        self,
+        features_df: pd.DataFrame,
+        apply_calibrator: bool = True,
+        *,
+        include_model_prob: bool = False,
+    ) -> pd.DataFrame:
+        """По запросу сохраняет model_prob после калибровки, до штрафов за новизну и замену."""
         validate_contract(features_df, "features_df", require_features=False)
         df = features_df.copy()
-        df["pred_prob"] = self._predict_raw_scores(df, apply_calibrator=apply_calibrator)
+        model_prob = self._predict_raw_scores(df, apply_calibrator=apply_calibrator)
+        df["pred_prob"] = self._apply_new_item_penalty(df, model_prob)
+        columns = CONTRACT_SCHEMAS["ranked_predictions_df"].copy()
+        if include_model_prob:
+            df["model_prob"] = model_prob
+            columns.append("model_prob")
         df = df.sort_values(["session_id", "pred_prob", "sku"], ascending=[True, False, True]).reset_index(drop=True)
 
         if self.resolve_substitutes:
@@ -235,7 +268,7 @@ class CartRanker:
             df["pred_prob"] = np.where(red_sub, df["pred_prob"] * 0.12, df["pred_prob"]).astype(np.float32)
             df = df.sort_values(["session_id", "pred_prob", "sku"], ascending=[True, False, True]).reset_index(drop=True)
 
-        df["rank"] = (df.groupby("session_id").cumcount() + 1).astype(np.int32)
+        df["rank"] = (df.groupby(_SESSION_KEY).cumcount() + 1).astype(np.int32)
 
         if self.sizing_strategy == "fixed_k":
             selected = (df["rank"] <= self.fixed_k) & (df["pred_prob"] > 0.0)
@@ -243,8 +276,10 @@ class CartRanker:
             selected = (df["pred_prob"] >= self.prob_threshold) & (df["rank"] <= self.max_k)
         elif self.sizing_strategy == "dynamic_utility":
             avg_sz = df["feat_user_avg_cart_size"].fillna(self.fixed_k) if "feat_user_avg_cart_size" in df.columns else pd.Series(self.fixed_k, index=df.index)
-            if self.use_cohort_thresholds and "feat_user_history_visits" in df.columns:
-                visits = df["feat_user_history_visits"].fillna(0).to_numpy()
+            if self.use_cohort_thresholds:
+                if "feat_user_history_visits" not in df:
+                    raise ValueError("Для когортных порогов нужен feat_user_history_visits.")
+                visits = _visit_counts(df["feat_user_history_visits"])
                 habit_thr = np.where(visits <= 1, 0.40, np.where(visits <= 5, 0.34, 0.30))
                 cap_mult = np.where(visits <= 1, 1.0, np.where(visits <= 5, 1.15, 1.30))
                 user_cap = np.clip(np.round(avg_sz.to_numpy() * cap_mult), self.min_k, self.max_k)
@@ -254,15 +289,16 @@ class CartRanker:
                 user_cap = np.clip(np.round(avg_sz.to_numpy() * 1.15), self.min_k, self.max_k)
 
             is_new = df["is_new_item"] == 1
-            is_collab = (df["source_collab"] == 1) & (df["source_search"] == 0) if ("source_collab" in df.columns and "source_search" in df.columns) else pd.Series(False, index=df.index)
-            new_thr = np.where(is_collab, self.collab_draft_threshold if self.include_collab else 0.99, self.exploration_draft_threshold if self.include_exploration else 0.99)
+            new_thr = np.where(_collab_only(df), self.collab_draft_threshold if self.include_collab else 0.99, self.exploration_draft_threshold if self.include_exploration else 0.99)
             eff_thr = np.where(is_new, new_thr, habit_thr)
             selected = ((df["pred_prob"] >= eff_thr) & (df["rank"] <= user_cap)) | ((df["rank"] <= self.min_k) & (df["pred_prob"] >= 0.25))
         else:
             raise ValueError(f"Неизвестная стратегия размера: '{self.sizing_strategy}'.")
 
+        if self.model_type == "last_cart":
+            selected &= df["feat_u2s_last_cart"].eq(1).fillna(False)
         df["selected_for_draft"] = selected.astype(np.int8)
-        result = df[["session_id", "user_client_id", "sku", "pred_prob", "rank", "is_new_item", "selected_for_draft"]].copy()
+        result = df[columns].copy()
         validate_contract(result, "ranked_predictions_df")
         return result
 
@@ -278,19 +314,48 @@ class CartRanker:
             obj = pickle.load(f)
         if not isinstance(obj, cls):
             raise TypeError(f"Ожидался объект CartRanker, получен {type(obj)}.")
+        version = getattr(obj, "feature_schema_version_", None)
+        if obj.model_type == "ml_boosting" and version != _FEATURE_SCHEMA_VERSION:
+            warnings.warn(
+                "У весов ml_boosting нет актуальной версии схемы признаков. "
+                "Переобучите модель на данных из нового FeatureStore.",
+                stacklevel=2,
+            )
         return obj
+
+
+def _check_session_coverage(registry: pd.DataFrame, *inputs: pd.DataFrame | None) -> None:
+    """Проверяет реестр до того, как разбиение по когортам может скрыть пропущенные визиты."""
+    if not set(_SESSION_KEY).issubset(registry.columns) or registry[_SESSION_KEY].isna().any().any():
+        raise ValueError("Для каждого визита в sessions_df нужны session_id и user_client_id.")
+    registered = pd.MultiIndex.from_frame(registry[_SESSION_KEY].drop_duplicates())
+    for frame in inputs:
+        if frame is None or frame is registry:
+            continue
+        observed = pd.MultiIndex.from_frame(frame[_SESSION_KEY].drop_duplicates())
+        if not observed.isin(registered).all():
+            raise ValueError("Передайте полный реестр sessions_df для всех визитов из прогнозов, целей и признаков.")
 
 
 def evaluate_predictions(
     predictions_df: pd.DataFrame,
     actual_targets_df: pd.DataFrame,
     features_df: pd.DataFrame | None = None,
+    *,
+    sessions_df: pd.DataFrame | None = None,
 ) -> dict[str, float]:
-    """Векторизованный расчёт продуктовых метрик качества черновика корзины."""
+    """Реестр учитывает и визиты без кандидатов и покупок. Без него видны только визиты из входных таблиц."""
     validate_contract(predictions_df, "ranked_predictions_df")
     validate_contract(actual_targets_df, "session_targets")
 
-    all_sessions = predictions_df[["session_id", "user_client_id"]].drop_duplicates()
+    if sessions_df is None:
+        inputs = [predictions_df, actual_targets_df]
+        if features_df is not None:
+            inputs.append(features_df)
+        sessions_df = pd.concat([frame[_SESSION_KEY] for frame in inputs], ignore_index=True)
+    else:
+        _check_session_coverage(sessions_df, predictions_df, actual_targets_df, features_df)
+    all_sessions = sessions_df[_SESSION_KEY].drop_duplicates()
     if len(all_sessions) == 0:
         return {
             "acceptance_rate": 0.0, "rejection_rate": 0.0, "utility_size": 0.0,
@@ -333,7 +398,7 @@ def evaluate_predictions(
 
     return {
         "acceptance_rate": round(acc, 4),
-        "rejection_rate": round(1.0 - acc, 4),
+        "rejection_rate": round(1.0 - acc, 4) if len(non_empty) else 0.0,
         "utility_size": round(float(stats["hit_count"].mean()), 4),
         "recall": round(rec, 4),
         "user_coverage": round(float((stats["draft_size"] > 0).mean()), 4),
@@ -348,11 +413,17 @@ def evaluate_by_cohort(
     predictions_df: pd.DataFrame,
     actual_targets_df: pd.DataFrame,
     features_df: pd.DataFrame,
+    *,
+    sessions_df: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Рассчитывает ключевые метрики в разрезе когорт Cold / Warm / Heavy."""
-    if "feat_user_history_visits" not in features_df.columns:
-        return pd.DataFrame()
-    sess_visits = features_df[["session_id", "user_client_id", "feat_user_history_visits"]].drop_duplicates(["session_id", "user_client_id"]).copy()
+    """Без sessions_df признаки должны содержать число прошлых визитов для каждой сессии."""
+    registry = features_df if sessions_df is None else sessions_df
+    _check_session_coverage(registry, predictions_df, actual_targets_df, features_df)
+    if "feat_user_history_visits" not in registry:
+        raise ValueError("Для оценки когорт передайте sessions_df с feat_user_history_visits для каждого визита.")
+    sess_visits = registry[[*_SESSION_KEY, "feat_user_history_visits"]].drop_duplicates().copy()
+    if sess_visits.duplicated(_SESSION_KEY).any():
+        raise ValueError("В sessions_df ожидается одно значение feat_user_history_visits для каждой сессии.")
     sess_visits["cohort"] = assign_user_cohort(sess_visits["feat_user_history_visits"])
     rows = []
     for cohort_name in ["Cold (0–1)", "Warm (2–5)", "Heavy (6+)"]:
@@ -362,7 +433,7 @@ def evaluate_by_cohort(
         p_sub = predictions_df.merge(c_keys, on=["session_id", "user_client_id"], how="inner")
         t_sub = actual_targets_df.merge(c_keys, on=["session_id", "user_client_id"], how="inner")
         f_sub = features_df.merge(c_keys, on=["session_id", "user_client_id"], how="inner")
-        m = evaluate_predictions(p_sub, t_sub, f_sub)
+        m = evaluate_predictions(p_sub, t_sub, f_sub, sessions_df=c_keys)
         rows.append({"cohort": cohort_name, "sessions": int(len(c_keys)), **m})
     return pd.DataFrame(rows)
 
@@ -372,14 +443,15 @@ def compute_calibration_stats(
     features_df: pd.DataFrame,
     n_bins: int = 8,
 ) -> dict[str, Any]:
-    """Вычисляет Brier Score и точки кривой калибровки по выровненным парам (session_id, user_client_id, sku)."""
-    joined = predictions_df[["session_id", "user_client_id", "sku", "pred_prob"]].merge(
+    """Использует вероятности до штрафов за новизну и замену, если они сохранены при прогнозе."""
+    probability = "model_prob" if "model_prob" in predictions_df else "pred_prob"
+    joined = predictions_df[["session_id", "user_client_id", "sku", probability]].merge(
         features_df[["session_id", "user_client_id", "sku", "target"]],
         on=["session_id", "user_client_id", "sku"],
         how="inner",
     )
     y_true = joined["target"].to_numpy(dtype=np.int32)
-    y_prob = np.clip(joined["pred_prob"].to_numpy(dtype=np.float64), 0.0, 1.0)
+    y_prob = np.clip(joined[probability].to_numpy(dtype=np.float64), 0.0, 1.0)
     brier = float(brier_score_loss(y_true, y_prob))
     prob_true, prob_pred = calibration_curve(y_true, y_prob, n_bins=n_bins, strategy="uniform")
     return {
@@ -389,20 +461,78 @@ def compute_calibration_stats(
     }
 
 
-if __name__ == "__main__":
-    train_df, test_df, test_targets = generate_synthetic_benchmark()
+def evaluate_unviewed(
+    predictions_df: pd.DataFrame,
+    actual_targets_df: pd.DataFrame,
+    features_df: pd.DataFrame,
+) -> dict[str, float]:
+    """Для всех покупок и предложений нужна история до визита, включая покупки вне топ-K."""
+    validate_contract(predictions_df, "ranked_predictions_df")
+    validate_contract(actual_targets_df, "session_targets")
+    keys = [*_SESSION_KEY, "sku"]
+    signals = ["is_new_item", "feat_u2s_view_count", "feat_u2s_search_hits"]
+    if not set(keys + signals).issubset(features_df.columns):
+        raise ValueError(f"В features_df нужны столбцы {keys + signals}.")
+
+    draft = predictions_df.loc[predictions_df["selected_for_draft"].eq(1)]
+    purchases = actual_targets_df.loc[actual_targets_df["target"].eq(1)]
+    required = pd.concat([draft[keys], purchases[keys]], ignore_index=True).drop_duplicates()
+    history = required.merge(features_df[keys + signals].drop_duplicates(), on=keys, how="left")
+    if history.duplicated(keys).any() or history[signals].isna().any().any():
+        raise ValueError("В features_df нужна полная и однозначная история для каждого купленного и предложенного товара.")
+
+    unviewed_new_items = history.loc[
+        history["is_new_item"].eq(1)
+        & history["feat_u2s_view_count"].eq(0)
+        & history["feat_u2s_search_hits"].eq(0),
+        keys,
+    ]
+    predictions = draft.merge(unviewed_new_items, on=keys).assign(is_new_item=1)
+    targets = purchases.merge(unviewed_new_items, on=keys)
+    metrics = evaluate_predictions(predictions, targets)
+    return {
+        "unviewed_hit_rate": metrics["exploration_hit_rate"],
+        "unviewed_recall": metrics["recall"],
+    }
+
+
+def run_benchmark() -> pd.DataFrame:
+    """Сравнивает восемь этапов на одних и тех же синтетических визитах.
+
+    Генератор выбирает покупки только из синтетических кандидатов. Связь между
+    товарами влияет на вероятность покупки уже при генерации целевых меток.
+    По этим результатам нельзя судить об эффекте для реальных пользователей.
+    """
+    train_df, test_df, test_targets = generate_synthetic_benchmark(640, 300, seed=42)
     uniq_s = sorted(train_df["session_id"].unique())
     cut = int(len(uniq_s) * 0.75)
     tr_split = train_df[train_df["session_id"].isin(set(uniq_s[:cut]))]
     va_split = train_df[train_df["session_id"].isin(set(uniq_s[cut:]))]
-    ranker = CartRanker(
-        model_type="ml_boosting",
-        sizing_strategy="dynamic_utility",
-        resolve_substitutes=True,
-        include_exploration=True,
-        include_collab=True,
-        use_calibration=True,
-        use_cohort_thresholds=True,
-    ).fit(tr_split, va_split)
-    preds = ranker.predict_and_size(test_df)
-    print("Этап 8 (Финальный):", evaluate_predictions(preds, test_targets, test_df))
+    visits = test_df[_SESSION_KEY].drop_duplicates()
+    keys = [*_SESSION_KEY, "sku"]
+    rows = []
+    for stage in range(1, 9):
+        ranker = CartRanker(
+            model_type={1: "last_cart", 2: "time_decay"}.get(stage, "ml_boosting"),
+            sizing_strategy="fixed_k" if stage <= 3 else "dynamic_utility",
+            resolve_substitutes=stage >= 5,
+            include_exploration=stage >= 6,
+            include_collab=stage >= 7,
+            use_calibration=stage == 8,
+            use_cohort_thresholds=stage == 8,
+        ).fit(tr_split, va_split)
+        preds = ranker.predict_and_size(test_df, include_model_prob=True)
+        metrics = evaluate_predictions(preds, test_targets, test_df, sessions_df=visits)
+        draft = preds.loc[preds["selected_for_draft"].eq(1), keys]
+        hits = len(draft.merge(test_targets, on=keys))
+        rows.append({
+            "stage": stage, **metrics,
+            "missed": len(test_targets) - hits, "extra": len(draft) - hits,
+            **evaluate_unviewed(preds, test_targets, test_df),
+            "brier": compute_calibration_stats(preds, test_df)["brier"],
+        })
+    return pd.DataFrame(rows)
+
+
+if __name__ == "__main__":
+    print(run_benchmark().to_string(index=False))
