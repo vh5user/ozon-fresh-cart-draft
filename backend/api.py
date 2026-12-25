@@ -83,6 +83,11 @@ _DEMO_CATALOG = [
     (301, "Гречка", "Крупы"),
     (302, "Чай", "Напитки"),
 ]
+# В пресетах U1 есть название добавки, но нет категории. Эти подписи нужны только для демо.
+_DEMO_ADDITION_CATEGORIES = {
+    "молоко пастеризованное": "Пастеризованное молоко",
+    "вода газированная": "Газированная",
+}
 
 _EVENT_DTYPES = {"sku": "Int64", "is_cart_add": "int8", "search_query": "string"}
 _RANKING_DEFAULTS = {
@@ -165,6 +170,17 @@ class _Session:
         return replace(
             self, number=self.number + 1, date=_next_date(self.date, days),
             history=[*self.history, visit], last_purchase_response=None,
+        )
+
+    def before_last_visit(self) -> "_Session":
+        """Восстанавливает вход прогноза на начало предыдущего визита профиля."""
+        last = self.history[-1]
+        interest = self.interest
+        if interest is not None:
+            interest = interest.loc[interest["timestamp"] < pd.Timestamp(last.date.value)]
+        return _Session(
+            self.user_id, last.number, last.date, train_cutoff=last.date,
+            history=self.history[:-1], interest=interest,
         )
 
     def replay_purchase(self, number: int, quantities: dict[int, int], days_passed: int) -> JSONResponse:
@@ -449,6 +465,18 @@ def _presets(profiles: list[dict], catalog: pd.DataFrame, demo: bool) -> dict[st
     return result
 
 
+def _preset_items(preset: dict, demo: bool) -> list[dict]:
+    """Дополняет только копию покупки для сессии без полного каталога."""
+    items = [item.copy() for item in preset["purchase"]["items"]]
+    if demo and preset["preset_id"].startswith("addition_") and preset["title"].startswith("База + "):
+        name = preset["title"].removeprefix("База + ")
+        items[1]["sku_name"] = name
+        product_type = " ".join(name.casefold().split()[:2])
+        if product_type in _DEMO_ADDITION_CATEGORIES:
+            items[1]["category"] = _DEMO_ADDITION_CATEGORIES[product_type]
+    return items
+
+
 def _train_events(data_dir: Path) -> pd.DataFrame:
     """Берет только события сессий train. Без разметки не обучается на общей истории."""
     events_path = data_dir / "events_sessionized.parquet"
@@ -480,6 +508,17 @@ def _past_interest(events: pd.DataFrame, session: _Session) -> pd.DataFrame:
     past["session_id"] = numbers
     past["user_client_id"] = session.user_id
     return past
+
+
+def _explanation_features(features: pd.DataFrame, interest: pd.DataFrame | None) -> pd.DataFrame:
+    """Уточняет тип действия для текста карточки, сохраняя признаки ранжировщика."""
+    if interest is None or interest.empty:
+        return features
+    counts = {}
+    for action in ("favorite", "click", "view"):
+        by_sku = interest.loc[interest["action_type"] == action, "sku"].value_counts()
+        counts[f"feat_u2s_{action}_count"] = features["sku"].map(by_sku).fillna(0).astype("int64")
+    return features.assign(**counts)
 
 
 def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
@@ -592,11 +631,15 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             features = store.build_online_features(events, pd.Timestamp(session.date.value), catalog)
             # В train могут остаться связи с товарами вне локального справочника.
             features = features.loc[features["sku"].isin(catalog["sku"])]
+            # Профиль хранит и визиты без покупок. Текущий шаг в историю еще не входит.
+            if "feat_user_history_visits" not in features:
+                features = features.assign(feat_user_history_visits=len(session.history))
             missing = {key: value for key, value in _RANKING_DEFAULTS.items() if key not in features}
             defaults = missing.copy() if ranker.include_exploration or ranker.resolve_substitutes else {}
-            score = "feat_u2s_collab_score"
-            if score in ranker.feature_cols_ and score not in features:
-                defaults[score] = 0
+            if ranker.model_type == "ml_boosting":
+                for name in ranker.feature_cols_:
+                    if name not in features:
+                        defaults.setdefault(name, 0)
             if features.empty:
                 predictions = pd.DataFrame(columns=CONTRACT_SCHEMAS["ranked_predictions_df"])
             else:
@@ -604,7 +647,8 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             explainer = CartExplainer(
                 history=[visit.items for visit in session.history], has_popularity=has_popularity
             )
-            cart = explainer.format_cart_output(predictions, features, catalog)
+            signals = _explanation_features(features, session.interest)
+            cart = explainer.format_cart_output(predictions, signals, catalog)
         except (ValueError, TypeError, RuntimeError, OverflowError) as error:
             raise HTTPException(500, "Не удалось рассчитать рекомендации.") from error
         headers = {
@@ -623,6 +667,12 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
             | collaborative_candidates(features)
         )
         return _Recommendations(cart, headers, ranker.model_type, not personal.any())
+
+    def purchase_coverage(before: _Session, items: list[dict]) -> float:
+        """Сравнивает уникальные товары покупки с черновиком, доступным до нее."""
+        purchased = {item["sku"] for item in items}
+        draft = {item["sku"] for item in recommend(before).cart["draft"]}
+        return len(purchased & draft) / len(purchased)
 
     def session_response(session_id: str, session: _Session, hit_rate: float = 0.0) -> JSONResponse:
         """Сохраняет состояние только после успешной сериализации выдачи."""
@@ -651,7 +701,11 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
 
     @application.post("/api/session/init")
     def init_session(request: InitRequest | PresetRequest) -> JSONResponse:
-        """Запускает сценарий и сохраняет только итоговый визит."""
+        """Запускает сессию по preset_id или по persona_id и visit_index.
+
+        В explore попадают дополнительные рекомендации, включая знакомые товары
+        вне черновика. Сценарии для запуска по preset_id доступны в GET /api/presets.
+        """
         profiles = []
         preset = {}
         if isinstance(request, PresetRequest):
@@ -672,13 +726,12 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         with lock:
             hit_rate = 0.0
             if "purchase" in preset:
-                order = preset["purchase"]
-                items = [item.copy() for item in order["items"]]
-                if preset["preset_id"].startswith("addition_") and preset["title"].startswith("База + "):
-                    items[1]["sku_name"] = preset["title"].removeprefix("База + ")
-                draft = {row["sku"] for row in recommend(session).cart["draft"]}
-                hit_rate = len(draft.intersection(item["sku"] for item in items)) / len(items)
-                session = session.after_purchase(items, order["days_passed"])
+                _, source = catalog_index()
+                items = _preset_items(preset, demo=source == "demo")
+                hit_rate = purchase_coverage(session, items)
+                session = session.after_purchase(items, preset["purchase"]["days_passed"])
+            elif session.history and session.history[-1].items:
+                hit_rate = purchase_coverage(session.before_last_visit(), session.history[-1].items)
             return session_response(uuid4().hex, session, hit_rate)
 
     @application.post("/api/session/purchase")

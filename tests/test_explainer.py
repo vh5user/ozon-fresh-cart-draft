@@ -227,6 +227,16 @@ class CartExplainerTest(unittest.TestCase):
                 self.assertIn("покупают вместе", str(item["reason_text"]))
                 self.assertIn("84%", str(item["reason_text"]))
 
+    def test_joint_purchase_score_disambiguates_popular_items(self) -> None:
+        """Двойной флаг требует ненулевой связи, явное действие важнее нее."""
+        features = self.features.assign(source_collab=1, source_cold=1, is_new_item=1)
+        for score, clicks, expected in ((0.6, 0, "collab"), (0.6, 1, "click"), (0, 0, "popular"),
+                                        (None, 0, "popular")):
+            with self.subTest(score=score, clicks=clicks):
+                signals = features.assign(feat_u2s_collab_score=score, feat_u2s_click_count=clicks)
+                result = self.explainer.format_cart_output(self.ranked.assign(is_new_item=1), signals, self.catalog)
+                self.assertEqual(result["draft"][0]["reason_tag"], expected)
+
     def test_collab_respects_personal_signals_and_legacy_cold_start(self) -> None:
         """Явные действия и привычки приоритетны, старый флаг U2 не доказывает связь."""
         features = self.features.assign(source_collab=1)

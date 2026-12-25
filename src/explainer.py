@@ -40,8 +40,12 @@ _REASON_TEXT = {
 
 
 def collaborative_candidates(features: pd.DataFrame) -> pd.Series:
-    """Исключает товары холодного старта, которым старый U2 ставит оба флага."""
-    return features["source_collab"].eq(1) & features["source_cold"].eq(0)
+    """При двойном флаге отличает реальную связь от старой разметки холодного старта."""
+    personal = features["source_cold"].eq(0)
+    if "feat_u2s_collab_score" in features:
+        score = pd.to_numeric(features["feat_u2s_collab_score"], errors="coerce")
+        personal |= score.between(0, 1, inclusive="right").fillna(False)
+    return features["source_collab"].eq(1) & personal
 
 
 def _validate_predictions(predictions: pd.DataFrame) -> None:
