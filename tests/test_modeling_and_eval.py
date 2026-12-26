@@ -4,10 +4,12 @@ import unittest
 import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import pandas as pd
 
 from src.contracts import CONTRACT_SCHEMAS, generate_synthetic_benchmark
+from src.explainer import CartExplainer
 from src.feature_store import FeatureStore
 from src.modeling_and_eval import (
     CartRanker,
@@ -15,6 +17,7 @@ from src.modeling_and_eval import (
     evaluate_by_cohort,
     evaluate_predictions,
     evaluate_unviewed,
+    run_benchmark,
 )
 
 INVALID_VISIT_COUNTS = ("нет данных", float("nan"), -1, 2.5, float("inf"))
@@ -28,6 +31,32 @@ class RankingTests(unittest.TestCase):
             "is_new_item": 0, "candidate_raw_score": [0.6, 0.9],
             "feat_u2s_buy_rate": [0.25, 0.9], "feat_u2s_last_cart": [1, 0],
         })
+
+    def test_time_decay_uses_elapsed_time_for_repeat_purchases(self):
+        ranker = CartRanker(model_type="time_decay")
+        # Один постоянный товар и второй, который берут через раз.
+        basket = self.features.assign(
+            feat_u2s_buy_rate=[1.0, 0.5], feat_u2s_time_decay=[1.0, 0.5],
+            feat_cycle_avg_interval=[2.0, 14.0], feat_user_avg_cart_size=2.0,
+        )
+        for days, expected in ((1, [10]), (7, [10, 20])):
+            with self.subTest(days=days):
+                result = ranker.predict_and_size(basket.assign(feat_cycle_days_since_last=float(days)))
+                self.assertEqual(result.loc[result.selected_for_draft.eq(1), "sku"].tolist(), expected)
+
+    def test_benchmark_time_decay_uses_serving_draft_size(self):
+        train, test, _ = generate_synthetic_benchmark(40, 4)
+        basket = test.iloc[:10].copy().assign(
+            feat_u2s_buy_rate=1.0, feat_u2s_time_decay=1.0, is_new_item=0,
+            feat_user_avg_cart_size=10, feat_sku_semantic_group=range(10), target=1,
+        )
+        targets = basket[CONTRACT_SCHEMAS["session_targets"]]
+        served = CartRanker.time_decay().predict_and_size(basket)
+        self.assertEqual(10, served["selected_for_draft"].sum())
+        with patch("src.modeling_and_eval.generate_synthetic_benchmark", return_value=(train, basket, targets)):
+            baseline = run_benchmark().set_index("stage").loc[2]
+        self.assertEqual(baseline["mean_draft_size"], 10)
+        self.assertEqual(baseline["recall"], 1)
 
     def test_last_cart_excludes_frequent_products_from_older_visits(self):
         ranker = CartRanker(model_type="last_cart", sizing_strategy="fixed_k")
@@ -168,6 +197,67 @@ class EvaluationTests(unittest.TestCase):
         })
         self.targets = pd.DataFrame({"session_id": [1, 2], "user_client_id": 7, "sku": [10, 20], "target": 1})
         self.sessions = pd.DataFrame({"session_id": [1, 2, 3], "user_client_id": 7, "feat_user_history_visits": 3})
+
+    def test_purchase_of_hidden_brand_is_a_miss_in_overall_and_cohort_metrics(self):
+        baskets = [[10, 30], [20, 40], [10, 50], [20, 60]]
+        catalog = pd.DataFrame({
+            "sku": [10, 20, 30, 40, 50, 60],
+            "sku_name": ["Яйца куриные С0 А", "Яйца куриные С0 Б", "Яблоки", "Груши", "Хлеб", "Курица"],
+            "category": ["Яйца", "Яйца", "Фрукты", "Фрукты", "Хлеб", "Мясо"],
+        })
+        events = pd.DataFrame([
+            (7, f"2026-01-0{day}", "cart", "add", None, sku, day, 1)
+            for day, basket in enumerate(baskets, 1) for sku in basket
+        ], columns=CONTRACT_SCHEMAS["events_sessionized"])
+        session = pd.DataFrame({"session_id": [5], "user_client_id": [7], "session_start_ts": ["2026-01-05"]})
+        features = FeatureStore().fit(events, catalog).build_offline_dataset(session, events, catalog)
+        predictions = CartRanker(model_type="time_decay").predict_and_size(features)
+        history = [[{"sku": sku, "qty": 1} for sku in basket] for basket in baskets]
+        cart = CartExplainer(history=history).format_cart_output(predictions, features, catalog)
+        self.assertEqual(predictions.loc[predictions["selected_for_draft"].eq(1), "sku"].tolist(), [20, 10])
+        self.assertEqual([item["sku"] for item in cart["draft"]], [20])
+
+        targets = self.targets.iloc[:1].assign(session_id=5)
+        overall = evaluate_predictions(predictions, targets, features)
+        cohort = evaluate_by_cohort(predictions, targets, features).iloc[0]
+        for name, result in (("overall", overall), ("cohort", cohort)):
+            with self.subTest(metrics=name):
+                self.assertEqual(result["recall"], 0.0)
+                self.assertEqual(result["acceptance_rate"], 0.0)
+                self.assertEqual(result["rejection_rate"], 1.0)
+                self.assertEqual(result["mean_draft_size"], 1.0)
+                self.assertEqual(result["utility_size"], 0.0)
+                self.assertEqual(result["net_saved_actions"], -1.0)
+                self.assertEqual(result["substitute_dup_rate"], 0.0)
+
+    def test_shared_session_id_keeps_joint_purchases_only_for_their_owner(self):
+        pair = pd.concat([self.predictions.assign(rank=2), self.predictions.assign(sku=20)])
+        predictions = pd.concat([pair, pair.assign(user_client_id=8)])
+        features = predictions.assign(
+            feat_user_history_visits=[4, 4, 10, 10],
+            feat_sku_semantic_group=5, feat_u2s_category_cooccurrence=0.1,
+        )
+        targets = self.targets.assign(session_id=1, user_client_id=[7, 8], sku=10)
+        history = {(1, 8): [[{"sku": 10, "qty": 1}, {"sku": 20, "qty": 1}]]}
+        metrics = evaluate_predictions(predictions, targets, features, history_by_session=history)
+        cohorts = evaluate_by_cohort(predictions, targets, features, history_by_session=history)
+        self.assertEqual(metrics["recall"], 0.5)
+        self.assertEqual(metrics["mean_draft_size"], 1.5)
+        self.assertEqual(cohorts["recall"].tolist(), [0.0, 1.0])
+
+    def test_benchmark_counts_hidden_purchase_as_missed_and_visible_brand_as_extra(self):
+        train, test, _ = generate_synthetic_benchmark(40, 4)
+        pair = test.iloc[:2].copy().assign(
+            feat_u2s_last_cart=1, feat_u2s_buy_rate=[0.6, 0.9], is_new_item=0,
+            feat_sku_semantic_group=5, feat_u2s_category_cooccurrence=0.0, target=[1, 0],
+        )
+        targets = pair.iloc[:1][CONTRACT_SCHEMAS["session_targets"]]
+        with patch("src.modeling_and_eval.generate_synthetic_benchmark", return_value=(train, pair, targets)):
+            result = run_benchmark().iloc[0]
+        self.assertEqual(result["missed"], 1)
+        self.assertEqual(result["extra"], 1)
+        self.assertEqual(result["mean_draft_size"], 1)
+        self.assertEqual(result["recall"], 0)
 
     def test_missing_candidates_count_as_missed_purchases(self):
         metrics = evaluate_predictions(self.predictions, self.targets)

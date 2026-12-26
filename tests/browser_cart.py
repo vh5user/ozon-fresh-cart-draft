@@ -19,6 +19,120 @@ class CartBrowserTests(unittest.TestCase):
         self.quick = self.page.locator(".quick-item").first
         expect(self.quick).to_be_enabled()
 
+    def assert_purchase(self, visit, expected):
+        expect(self.page.locator("#current-visit")).to_have_text(f"Визит {visit}")
+        with self.page.expect_response("**/api/session/purchase") as purchase:
+            self.page.locator("#purchase-submit").click()
+        self.assertEqual(purchase.value.status, 200)
+        order = purchase.value.request.post_data_json or {}
+        self.assertEqual(order["expected_visit_number"], visit)
+        self.assertCountEqual(order["items"], [{"sku": sku, "qty": qty} for sku, qty in expected.items()])
+        expect(self.page.locator("#current-visit")).to_have_text(f"Визит {visit + 1}")
+
+    def test_removed_profile_item_can_be_readded_without_resetting_edits(self):
+        self.page.locator("#preset-regular").click()
+        expect(self.page.locator("#player-title")).to_have_text("Регулярное повторение товара")
+        self.page.locator("#next-visit").click()
+        expect(self.page.locator("#current-visit")).to_have_text("Визит 3")
+        item = self.page.locator('#draft-items [data-sku="148663"]')
+        name = "Колбаски Охотничьи"
+        expect(item.locator("h3")).to_contain_text(name)
+        item.locator(".remove-button").click()
+        expect(item).to_have_count(0)
+        self.page.locator('#draft-items [data-quantity-change="1"]').first.click()
+        expected = {
+            int(row.get_attribute("data-sku") or ""): int(row.locator(".item-quantity").inner_text())
+            for row in self.page.locator("#draft-items [data-sku]").all()
+        }
+        self.page.locator("#catalog-query").fill(name)
+        result = self.page.locator('#search-results [data-sku="148663"]')
+        expect(result.locator("h3")).to_contain_text(name)
+        result.get_by_role("button").click()
+        expect(item.locator("h3")).to_contain_text(name)
+        self.assert_purchase(3, {**expected, 148663: 1})
+
+    def test_new_user_can_find_and_buy_sausage(self):
+        for query in ("колбаса", "колбасу"):
+            with self.subTest(query=query):
+                self.page.locator("#preset-new").click()
+                self.page.locator("#catalog-query").fill(query)
+                result = self.page.locator("#search-results [data-sku]").filter(has_text="колбас").first
+                expect(result.locator("h3")).to_contain_text("колбас", ignore_case=True)
+                sku = int(result.get_attribute("data-sku") or "")
+                result.get_by_role("button").click()
+                expect(self.page.locator(f'#draft-items [data-sku="{sku}"]')).to_be_visible()
+                self.assert_purchase(1, {sku: 1})
+
+    def search_catalog(self, query):
+        with self.page.expect_response("**/api/catalog/search?**") as response:
+            self.page.locator("#catalog-query").fill(query)
+        self.assertEqual(response.value.status, 200)
+        skus = [product["sku"] for product in response.value.json()]
+        results = self.page.locator("#search-results [data-sku]")
+        expect(results).to_have_count(len(skus))
+        shown = [int(row.get_attribute("data-sku") or "") for row in results.all()]
+        self.assertCountEqual(shown, skus)
+        return shown
+
+    def test_new_user_finds_eggs_by_grade_and_sku(self):
+        self.page.locator("#preset-new").click()
+        for query in ("яйца С0", "яйца СО"):
+            with self.subTest(query=query):
+                self.assertCountEqual(self.search_catalog(query), [96996, 130073, 164779])
+        self.assertEqual(self.search_catalog("96996"), [96996])
+
+    def test_new_user_can_readd_eggs_without_resetting_edits(self):
+        self.page.locator("#preset-new").click()
+        self.quick.click()
+        other_sku = int(self.quick.get_attribute("data-sku") or "")
+        other = self.page.locator(f'#draft-items [data-sku="{other_sku}"]')
+        eggs = self.page.locator('#draft-items [data-sku="96996"]')
+        result = self.page.locator('#search-results [data-sku="96996"]')
+        self.assertIn(96996, self.search_catalog("яйца С0"))
+        result.get_by_role("button").click()
+        expect(eggs.locator("h3")).to_contain_text("Яйца куриные отборные СО")
+        eggs.locator(".remove-button").click()
+        expect(eggs).to_have_count(0)
+        other.locator('[data-quantity-change="1"]').click()
+        expect(other.locator(".item-quantity")).to_have_text("2")
+        self.assertEqual(self.search_catalog("96996"), [96996])
+        result.get_by_role("button").click()
+        expect(eggs.locator(".item-quantity")).to_have_text("1")
+        expect(other.locator(".item-quantity")).to_have_text("2")
+        self.assert_purchase(1, {other_sku: 2, 96996: 1})
+        history = self.page.locator("#session-history .session-visit")
+        expect(history.locator("strong")).to_have_text("Визит 1")
+        expect(history).to_contain_text("Куплено: 3 ед.")
+
+    def test_new_user_can_buy_both_milk_brands(self):
+        self.page.locator("#preset-new").click()
+        for brand, sku in (("ЭкоНива", 43149), ("Село Зеленое", 133075)):
+            self.assertIn(sku, self.search_catalog(brand), brand)
+            result = self.page.locator(f'#search-results [data-sku="{sku}"]')
+            expect(result.locator("h3")).to_contain_text(brand)
+            result.get_by_role("button").click()
+            expect(self.page.locator(f'#draft-items [data-sku="{sku}"] h3')).to_contain_text(brand)
+        self.assert_purchase(1, {43149: 1, 133075: 1})
+        expect(self.page.locator("#session-history .session-visit")).to_contain_text("Куплено: 2 ед.")
+
+    def test_day_and_week_change_the_draft_for_the_same_purchase(self):
+        purchases = []
+        self.page.on("response", lambda r: purchases.append(r) if r.url.endswith("/api/session/purchase") else None)
+        self.page.get_by_role("button", name="Через день и через неделю").click()
+        variants = self.page.locator("#comparison .variant")
+        expect(variants).to_have_count(2)
+        self.assertEqual(len(purchases), 2)
+        orders = [response.request.post_data_json or {} for response in purchases]
+        self.assertEqual([order["days_passed"] for order in orders], [1, 7])
+        self.assertCountEqual(orders[0]["items"], orders[1]["items"])
+        drafts = []
+        for variant, response in zip(variants.all(), purchases):
+            skus = {item["sku"] for item in response.json()["draft"]}
+            shown = {int(row.get_attribute("data-sku") or "") for row in variant.locator("li").all()}
+            self.assertEqual(shown, skus)
+            drafts.append(skus)
+        self.assertNotEqual(*drafts)
+
     def test_quantity_change_and_removal_clear_old_confirmation(self):
         self.quick.click()
         status = self.page.locator("#scenario-status")
@@ -147,6 +261,14 @@ class CartBrowserTests(unittest.TestCase):
         expect(coverage).to_have_text(no_purchase)
 
     def test_matching_time_decay_drafts_suggest_comparing_additions(self):
+        # У профиля с короткой историей оба интервала дают один черновик.
+        # Выбираем его для сравнения, сами прогнозы по-прежнему считает сервер.
+        def short_history(route):
+            response = route.fetch()
+            profile = next(p for p in response.json() if p["persona_id"] == "user_917")
+            route.fulfill(response=response, json=[profile])
+
+        self.page.route("**/api/personas", short_history, times=1)
         self.page.locator("#preset-days").click()
         comparison = self.page.locator("#comparison")
         expect(comparison).to_contain_text("Состав и количество совпали")

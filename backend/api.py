@@ -9,6 +9,7 @@ from functools import cache, lru_cache
 from math import isfinite
 from pathlib import Path
 from threading import Lock
+from typing import TypeGuard
 from uuid import uuid4
 
 import pandas as pd
@@ -254,7 +255,7 @@ def _is_nonnegative_number(value: object) -> bool:
     )
 
 
-def _is_nonblank(value: object) -> bool:
+def _is_nonblank(value: object) -> TypeGuard[str]:
     """Проверяет непустую строку."""
 
     return isinstance(value, str) and bool(value.strip())
@@ -478,6 +479,21 @@ def _preset_items(preset: dict, demo: bool) -> list[dict]:
     return items
 
 
+def _demo_products(profiles: list[dict]) -> Iterator[dict]:
+    """Перебирает позиции визитов и добавки из проверенной пары пресетов."""
+    for profile in profiles:
+        for visit in profile["visits"]:
+            yield from visit["items"]
+    try:
+        presets = _configured_presets(profiles)
+    except (ValueError, TypeError, HTTPException, OverflowError):
+        # Ошибка пресета не мешает искать обычные товары профиля.
+        return
+    for preset in presets.values():
+        if "purchase" in preset:
+            yield _preset_items(preset, demo=True)[1]
+
+
 def _train_events(data_dir: Path) -> pd.DataFrame:
     """Берет только события сессий train. Без разметки не обучается на общей истории."""
     events_path = data_dir / "events_sessionized.parquet"
@@ -536,7 +552,7 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
 
     @cache
     def catalog_index() -> tuple[CatalogSearcher, str]:
-        """Строит индекс один раз на приложение."""
+        """Базовый каталог для рекомендаций и автоматического выбора добавок."""
         path = data_dir / "sku_catalog_clean.parquet"
         try:
             if not path.exists():
@@ -546,10 +562,36 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         except (OSError, ValueError, TypeError) as error:
             raise HTTPException(500, "Не удалось загрузить каталог.") from error
 
+    @cache
+    def shopping_catalog() -> tuple[CatalogSearcher, str]:
+        """Использует карточки из всех визитов только для поиска и ручной покупки."""
+        index, source = catalog_index()
+        if source != "demo":
+            return index, source
+        try:
+            profiles, _ = _read_profiles(personas_path)
+        except HTTPException:
+            return index, source
+        products = {row[0]: row for row in _DEMO_CATALOG}
+        for item in _demo_products(profiles):
+            sku = item["sku"]
+            name, category = item.get("sku_name"), item.get("category")
+            if sku in products or not -(2**63) <= sku < 2**63 or not _is_nonblank(name):
+                continue
+            if not _is_nonblank(category):
+                category = "Без категории"
+            # JSON допускает одиночные суррогаты, а HTTP-ответ в UTF-8 их не поддерживает.
+            if re.search(r"[\ud800-\udfff]", name + category):
+                continue
+            products[sku] = (sku, name, category)
+        if len(products) == len(_DEMO_CATALOG):
+            return index, source
+        return CatalogSearcher(pd.DataFrame(products.values(), columns=index.catalog.columns)), source
+
     @application.get("/api/catalog/search")
     def search_catalog(q: str, limit: int = Query(default=20, ge=0)) -> JSONResponse:
         """Ищет товары в справочнике U1."""
-        index, source = catalog_index()
+        index, source = shopping_catalog()
         return JSONResponse(index.search(q, limit), headers={"X-Catalog-Source": source})
 
     @application.get("/api/personas")
@@ -586,7 +628,7 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
         try:
             train = _train_events(data_dir)
             has_weights = path.exists()
-            ranker = CartRanker.load(path) if has_weights else CartRanker(model_type="time_decay")
+            ranker = CartRanker.load(path) if has_weights else CartRanker.time_decay()
         except Exception as error:
             raise HTTPException(500, "Не удалось загрузить данные или модель.") from error
         return train, ranker, path.name if has_weights else "demo"
@@ -761,13 +803,22 @@ def create_app(frontend_dir: Path, personas_path: Path) -> FastAPI:
                 if expected != current.number:
                     return current.replay_purchase(expected, quantities, request.days_passed)
             skus = set(quantities)
-            index, source = catalog_index()
-            unknown = skus.difference(index.catalog["sku"])
-            if unknown and source == "demo":
-                unknown.difference_update(item["sku"] for visit in current.history for item in visit.items)
+            index, source = shopping_catalog()
+            items = [dict(item) for item in request.items]
+            if source == "demo":
+                # Сохраняем карточку из истории при совпадении SKU у разных товаров.
+                known = {item["sku"] for visit in current.history for item in visit.items}
+                new = index.catalog.loc[index.catalog["sku"].isin(skus - known)]
+                cards = {sku: {"sku_name": name, "category": category}
+                         for sku, name, category in new.itertuples(index=False, name=None)}
+                for item in items:
+                    item.update(cards.get(item["sku"], {}))
+                unknown = skus - known - cards.keys()
+            else:
+                unknown = skus.difference(index.catalog["sku"])
             if unknown:
                 raise HTTPException(422, "Товар не найден.")
-            next_session = current.after_purchase([dict(item) for item in request.items], request.days_passed)
+            next_session = current.after_purchase(items, request.days_passed)
             hit_rate = len(skus & current.draft_skus) / len(skus)
             response = session_response(session_id, next_session, hit_rate)
             if expected is not None:

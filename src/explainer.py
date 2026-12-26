@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Hashable, Iterator, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from numbers import Real
 from typing import Any
 
@@ -14,7 +14,10 @@ from pandas.api.types import is_float_dtype, is_integer_dtype
 from src.contracts import validate_contract
 
 
-_CANDIDATE_KEY = ["session_id", "user_client_id", "sku"]
+_History = Sequence[Sequence[dict[str, int]]]
+HistoryBySession = Mapping[tuple[Any, Any], _History]
+_SESSION_KEY = ["session_id", "user_client_id"]
+_CANDIDATE_KEY = [*_SESSION_KEY, "sku"]
 _METADATA = ["sku_name", "category"]
 _SUBSTITUTE_FEATURES = ("feat_sku_semantic_group", "feat_u2s_category_cooccurrence")
 _INTEREST_FEATURES = (
@@ -104,12 +107,25 @@ def _alternates(first: set[int], second: set[int], rate_a: Any, rate_b: Any) -> 
     return all(isinstance(rate, Real) and 0 <= float(rate) < _COOCCURRENCE_LIMIT for rate in (rate_a, rate_b))
 
 
-def _unique_items(items: pd.DataFrame, visits: dict[int, set[int]]) -> Iterator[dict[Hashable, Any]]:
+def _purchase_visits(history: _History) -> dict[int, set[int]]:
+    visits: dict[int, set[int]] = defaultdict(set)
+    for index, basket in enumerate(history):
+        for item in basket:
+            visits[item["sku"]].add(index)
+    return visits
+
+
+def _ordered_rows(items: pd.DataFrame) -> list[dict[Hashable, Any]]:
+    ordered = items.sort_values(["selected_for_draft", "rank", "sku"], ascending=[False, True, True])
+    return ordered.to_dict(orient="records")
+
+
+def _hidden_skus(rows: list[dict[Hashable, Any]], visits: dict[int, set[int]]) -> set[int]:
     """Сохраняет совместные покупки и оставляет лидера среди подтвержденных замен."""
-    rows = items.to_dict(orient="records")
     peers = _semantic_peers(rows)
     rates = {row["sku"]: row.get("feat_u2s_category_cooccurrence") for row in rows}
     kept: set[int] = set()
+    hidden: set[int] = set()
     for row in rows:
         sku = row["sku"]
         similar = peers.get(sku, set())
@@ -119,9 +135,73 @@ def _unique_items(items: pd.DataFrame, visits: dict[int, set[int]]) -> Iterator[
             _alternates(purchases, visits.get(other, set()), rates[sku], rates[other])
             for other in kept.intersection(similar)
         ):
-            continue
-        kept.add(sku)
-        yield row
+            hidden.add(sku)
+        else:
+            kept.add(sku)
+    return hidden
+
+
+def _possible_substitutes(items: pd.DataFrame) -> pd.DataFrame:
+    """Сужает пакет до визитов с повторяющимися группами или сигнатурами в черновике."""
+    familiar = items.loc[
+        items["selected_for_draft"].eq(1) & items["is_new_item"].eq(0) & items["is_new_item_feature"].eq(0)
+    ]
+    possible = pd.Series(False, index=familiar.index)
+    semantics = [name for name in ("feat_sku_semantic_group", "semantic_signature") if name in familiar]
+    for name in semantics:
+        values = familiar[name]
+        if not is_integer_dtype(values):
+            values = values.map(_normalized).replace("", None)
+        possible |= values.notna() & familiar[_SESSION_KEY].assign(value=values).duplicated(keep=False)
+    pairs = familiar.loc[possible]
+    if len(semantics) < 2 or pairs.empty:
+        return pairs
+    # Товары вне черновика тоже могут указывать на конфликт группы и сигнатуры.
+    return items.merge(pairs[_SESSION_KEY].drop_duplicates(), on=_SESSION_KEY)
+
+
+def visible_draft(
+    predictions_df: pd.DataFrame,
+    features_df: pd.DataFrame | None = None,
+    *,
+    sku_catalog_df: pd.DataFrame | None = None,
+    history_by_session: HistoryBySession | None = None,
+) -> pd.DataFrame:
+    """Возвращает показанные позиции. Ключ истории до визита имеет вид (session_id, user_client_id)."""
+    draft = predictions_df.loc[predictions_df["selected_for_draft"].eq(1)].drop_duplicates(_CANDIDATE_KEY)
+    if draft.empty or (features_df is None and sku_catalog_df is None):
+        return draft
+
+    items = predictions_df[[*_CANDIDATE_KEY, "rank", "selected_for_draft", "is_new_item"]].reset_index(drop=True)
+    if features_df is not None and set(_CANDIDATE_KEY).issubset(features_df):
+        signals = ["is_new_item", *_SUBSTITUTE_FEATURES, "feat_sku_category_id", "category", "semantic_signature"]
+        columns = [*_CANDIDATE_KEY, *(name for name in signals if name in features_df)]
+        features = features_df[columns].drop_duplicates(_CANDIDATE_KEY)
+        features = features.rename(columns={"is_new_item": "is_new_item_feature"})
+        items = items.merge(features, on=_CANDIDATE_KEY, how="left")
+    if sku_catalog_df is not None:
+        metadata = [name for name in ("category", "semantic_signature") if name in sku_catalog_df]
+        items = items.drop(columns=metadata, errors="ignore").merge(
+            sku_catalog_df[["sku", *metadata]], on="sku", how="left", validate="many_to_one"
+        )
+    if "category" not in items:
+        items["category"] = items.get("feat_sku_category_id", "")
+    if "is_new_item_feature" not in items:
+        items["is_new_item_feature"] = items["is_new_item"]
+
+    review = _possible_substitutes(items)
+    if review.empty:
+        return draft
+
+    groups: dict[tuple[Hashable, Hashable], list[dict[Hashable, Any]]] = defaultdict(list)
+    for row in _ordered_rows(review):
+        groups[row["session_id"], row["user_client_id"]].append(row)
+    hidden = set()
+    for key, rows in groups.items():
+        history = history_by_session.get(key, ()) if history_by_session else ()
+        for sku in _hidden_skus(rows, _purchase_visits(history)):
+            hidden.add((*key, sku))
+    return draft.loc[~pd.MultiIndex.from_frame(draft[_CANDIDATE_KEY]).isin(hidden)]
 
 
 def _signal(value: Any) -> float:
@@ -159,16 +239,12 @@ class CartExplainer:
     """Готовит карточки для выдачи по одному визиту пользователя."""
 
     def __init__(
-        self, *, history: Sequence[Sequence[dict[str, int]]] = (), has_popularity: bool = True
+        self, *, history: _History = (), has_popularity: bool = True
     ) -> None:
         """Из прошлых корзин в порядке времени запоминает визиты и последнее количество по SKU."""
         self._has_popularity = has_popularity
-        self._visits: dict[int, set[int]] = defaultdict(set)
-        self._last_qty: dict[int, int] = {}
-        for index, basket in enumerate(history):
-            for item in basket:
-                self._visits[item["sku"]].add(index)
-                self._last_qty[item["sku"]] = item["qty"]
+        self._visits = _purchase_visits(history)
+        self._last_qty = {item["sku"]: item["qty"] for basket in history for item in basket}
 
     def format_cart_output(
         self,
@@ -216,8 +292,11 @@ class CartExplainer:
             if not items[column].map(lambda value: isinstance(value, str) and bool(value.strip())).all():
                 raise ValueError(f"В каталоге {column} должен содержать непустой текст.")
 
-        items = items.sort_values(["selected_for_draft", "rank", "sku"], ascending=[False, True, True])
-        for row in _unique_items(items, self._visits):
+        rows = _ordered_rows(items)
+        hidden = _hidden_skus(rows, self._visits)
+        for row in rows:
+            if row["sku"] in hidden:
+                continue
             probability = float(row["pred_prob"])
             tag = _reason_tag(row, self._has_popularity)
             text = f"Оценка модели {probability:.0%}."

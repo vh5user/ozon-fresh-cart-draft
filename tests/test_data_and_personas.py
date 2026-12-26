@@ -229,6 +229,40 @@ class DataTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             search.search("молоко", -1)
 
+    def test_search_equates_egg_grades_without_changing_other_codes(self) -> None:
+        catalog = pd.DataFrame({
+            "sku": [96996, 130073, 164779, 176313, 200, 201, 202, 203],
+            "sku_name": ["Яйца куриные СО 10 шт", "Яйца отборные С0, 10 шт", "Яйца куриные (CO)",
+                         "Яйца куриные СВ", "Соус С0 500 мл", "Соус СО 500 мл", "Яйца С1, Сосновка",
+                         "Яйца С1, серия С01"],
+            "category": ["Яйца"] * 4 + ["Соусы", "Соусы", "Яйца", "Яйца"],
+        })
+        for storage in ("python", "pyarrow"):
+            with self.subTest(storage=storage), pd.option_context("mode.string_storage", storage):
+                search = CatalogSearcher(catalog)
+                for query in ("яйца СО", "ЯЙЦА с0", "С0 яйца", "яйца C0"):
+                    self.assertEqual([item["sku"] for item in search.search(query)], [96996, 130073, 164779])
+                self.assertEqual([item["sku"] for item in search.search("яйца С0 10 шт")], [96996, 130073])
+                self.assertEqual(search.search("130073")[0]["sku"], 130073)
+                self.assertEqual([item["sku"] for item in search.search("яйца С01")], [203])
+                self.assertEqual([item["sku"] for item in search.search("соус С0")], [200])
+                self.assertEqual(search.search("соус С0 5оо"), [])
+
+    def test_search_accepts_accusative_when_literal_product_name_is_missing(self) -> None:
+        catalog = pd.DataFrame({
+            "sku": [1, 2, 3, 4], "sku_name": ["Колбаса Докторская", "Колбаса Салями", "Паста к супу", "Вода"],
+            "category": ["Мясо", "Мясо", "Бакалея", "Напитки"],
+        })
+        for storage in ("python", "pyarrow"):
+            with self.subTest(storage=storage), pd.option_context("mode.string_storage", storage):
+                search = CatalogSearcher(catalog)
+                self.assertEqual([item["sku"] for item in search.search("КОЛБАСУ")], [1, 2])
+                self.assertEqual([item["sku"] for item in search.search("колбасу доктор")], [1])
+                self.assertEqual(search.search("колбасу сыр"), [])
+                self.assertEqual(search.search("0001"), [])
+                self.assertEqual(search.search("супу")[0]["sku"], 3)
+                self.assertEqual(search.search("воду")[0]["sku"], 4)
+
     def test_end_to_end_parquet_and_inventory(self) -> None:
         meta, targets, catalog = profile_fixture()
         with tempfile.TemporaryDirectory() as temp:
