@@ -29,6 +29,126 @@ class CartBrowserTests(unittest.TestCase):
         self.assertCountEqual(order["items"], [{"sku": sku, "qty": qty} for sku, qty in expected.items()])
         expect(self.page.locator("#current-visit")).to_have_text(f"Визит {visit + 1}")
 
+    def test_starter_products_fit_mobile_and_share_one_explanation(self):
+        self.page.set_viewport_size({"width": 375, "height": 812})
+        cards = self.page.locator("#explore-items article")
+        self.assertEqual(cards.count(), 8)
+        self.assertEqual(cards.locator(".reason-text, .reason-badge").count(), 0)
+        expect(self.page.locator("#explore-hint")).to_be_visible()
+        for row in cards.all():
+            expect(row).to_contain_text("SKU " + row.get_attribute("data-sku"))
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
+        self.quick.click()
+        self.assert_purchase(1, {int(self.quick.get_attribute("data-sku")): 1})
+        expect(self.page.locator("#explore-hint")).to_be_hidden()
+        expect(self.page.locator("#draft-items .reason-text").first).to_be_visible()
+        self.page.locator("#preset-new").click()
+        expect(self.page.locator("#current-visit")).to_have_text("Визит 1")
+        expect(self.page.locator("#draft-items article")).to_have_count(0)
+
+    def test_cart_edits_require_confirmation_before_changing_visit(self):
+        self.page.locator("#preset-regular").click()
+        expect(self.page.locator("#current-visit")).to_have_text("Визит 2")
+        row = self.page.locator("#draft-items article").first
+        original = int(row.locator(".item-quantity").inner_text())
+        row.locator('[data-quantity-change="1"]').click()
+        dialogs, requests = [], []
+        self.page.on("request", lambda r: requests.append(r.url) if "/api/session/" in r.url else None)
+
+        def cancel(dialog):
+            dialogs.append(dialog.message)
+            dialog.dismiss()
+
+        self.page.on("dialog", cancel)
+        for index, selector in enumerate(("#next-visit", "#previous-visit", "#preset-new",
+                                          "#preset-items", "#preset-days", "#preset-regular"), 1):
+            self.page.locator(selector).click()
+            self.assertEqual(len(dialogs), index, selector)
+            self.assertIn("изменения", dialogs[-1].lower())
+            expect(self.page.locator("#current-visit")).to_have_text("Визит 2")
+            expect(row.locator(".item-quantity")).to_have_text(str(original + 1))
+        self.page.locator("#open-personas").click()
+        self.page.locator(".play-visit").first.click()
+        self.assertEqual(len(dialogs), 7)
+        self.assertEqual(requests, [])
+        self.page.locator("#close-personas").click()
+        row.locator('[data-quantity-change="-1"]').click()
+        self.page.locator("#next-visit").click()
+        expect(self.page.locator("#current-visit")).to_have_text("Визит 3")
+        self.assertEqual(len(dialogs), 7)
+        expect(self.page.locator("#checkout-title")).to_have_text("Оформление покупки")
+
+    def test_confirmed_visit_change_clears_undo_and_unchanged_cart_skips_prompt(self):
+        self.page.locator("#preset-regular").click()
+        visit = self.page.locator("#current-visit")
+        expect(visit).to_have_text("Визит 2")
+        remove = self.page.locator("#draft-items .remove-button").first
+        restore = self.page.locator("#removed-items button")
+        remove.click()
+        restore.click()
+        self.page.locator("#next-visit").click()
+        expect(visit).to_have_text("Визит 3")
+        for selector, number in (("#previous-visit", 2), ("#next-visit", 3)):
+            remove.click()
+            with self.page.expect_event("dialog"):
+                self.page.once("dialog", lambda dialog: dialog.accept())
+                self.page.locator(selector).click()
+            expect(visit).to_have_text(f"Визит {number}")
+            expect(restore).to_have_count(0)
+
+    def test_removed_products_can_be_restored_in_any_order(self):
+        self.page.locator("#preset-regular").click()
+        expect(self.page.locator("#current-visit")).to_have_text("Визит 2")
+        rows = self.page.locator("#draft-items article")
+        for _ in range(2):
+            rows.first.locator('[data-quantity-change="1"]').click()
+        expected = {int(row.get_attribute("data-sku")): int(row.locator(".item-quantity").inner_text())
+                    for row in rows.all()}
+        removed = list(expected)[:2]
+        for sku in removed:
+            self.page.locator(f'#draft-items [data-sku="{sku}"] .remove-button').click()
+        buttons = self.page.locator("#removed-items button")
+        self.assertEqual(buttons.count(), 2)
+        self.page.once("dialog", lambda d: d.dismiss())
+        self.page.locator("#previous-visit").click()
+        self.page.route("**/api/session/init", lambda r: r.fulfill(status=503, json={}), times=1)
+        self.page.once("dialog", lambda d: d.accept())
+        self.page.locator("#next-visit").click()
+        expect(self.page.locator("#scenario-status")).to_contain_text("Не удалось")
+        self.page.route("**/api/session/purchase", lambda r: r.fulfill(status=422, json={}), times=1)
+        with self.page.expect_response("**/api/session/purchase") as purchase:
+            self.page.locator("#purchase-submit").click()
+        self.assertEqual(purchase.value.status, 422)
+        for sku in reversed(removed):
+            self.page.locator(f'#removed-items [data-sku="{sku}"] button').click()
+            expect(self.page.locator(f'#draft-items [data-sku="{sku}"] .item-quantity')).to_have_text(str(expected[sku]))
+        expect(buttons).to_have_count(0)
+        last_removed = int(rows.first.get_attribute("data-sku"))
+        rows.first.locator(".remove-button").click()
+        del expected[last_removed]
+        self.assert_purchase(2, expected)
+        expect(buttons).to_have_count(0)
+
+    def test_identical_names_remain_distinct_through_purchase(self):
+        skus = (3867, 223236)
+        self.assertCountEqual(self.search_catalog("Лимонад Черноголовка Кола, 2 л"), skus)
+        for sku in skus:
+            result = self.page.locator(f'#search-results [data-sku="{sku}"]')
+            self.assertIn(f"SKU {sku}", result.inner_text())
+            result.get_by_role("button", name=re.compile(f"SKU {sku}")).click()
+            expect(self.page.locator("#catalog-status")).to_contain_text(f"SKU {sku}")
+            row = self.page.locator(f'#draft-items [data-sku="{sku}"]')
+            expect(row).to_contain_text(f"SKU {sku}")
+            for button in row.get_by_role("button").all():
+                expect(button).to_have_accessible_name(re.compile(f"SKU {sku}"))
+        first = self.page.locator('#draft-items [data-sku="3867"]')
+        first.locator('[data-quantity-change="1"]').click()
+        first.locator(".remove-button").click()
+        self.page.get_by_role("button", name=re.compile("Вернуть .*SKU 3867")).click()
+        self.assert_purchase(1, {3867: 2, 223236: 1})
+        for sku in skus:
+            expect(self.page.locator(f'#draft-items [data-sku="{sku}"]')).to_contain_text(f"SKU {sku}")
+
     def test_removed_profile_item_can_be_readded_without_resetting_edits(self):
         self.page.locator("#preset-regular").click()
         expect(self.page.locator("#player-title")).to_have_text("Регулярное повторение товара")
@@ -49,6 +169,7 @@ class CartBrowserTests(unittest.TestCase):
         expect(result.locator("h3")).to_contain_text(name)
         result.get_by_role("button").click()
         expect(item.locator("h3")).to_contain_text(name)
+        expect(self.page.locator("#removed-items button")).to_have_count(0)
         self.assert_purchase(3, {**expected, 148663: 1})
 
     def test_new_user_can_find_and_buy_sausage(self):
@@ -76,9 +197,11 @@ class CartBrowserTests(unittest.TestCase):
 
     def test_new_user_finds_eggs_by_grade_and_sku(self):
         self.page.locator("#preset-new").click()
-        for query in ("яйца С0", "яйца СО"):
+        for query in ("яйца С0", "яйца СО", "куриные СО", "куриные С0"):
             with self.subTest(query=query):
                 self.assertCountEqual(self.search_catalog(query), [96996, 130073, 164779])
+        for query in ("СО Волжанин", "С0 Волжанин"):
+            self.assertEqual(self.search_catalog(query), [164779])
         self.assertEqual(self.search_catalog("96996"), [96996])
 
     def test_new_user_can_readd_eggs_without_resetting_edits(self):
@@ -107,7 +230,8 @@ class CartBrowserTests(unittest.TestCase):
     def test_new_user_can_buy_both_milk_brands(self):
         self.page.locator("#preset-new").click()
         for brand, sku in (("ЭкоНива", 43149), ("Село Зеленое", 133075)):
-            self.assertIn(sku, self.search_catalog(brand), brand)
+            query = "ЭкоНива 1л" if sku == 43149 else brand
+            self.assertIn(sku, self.search_catalog(query), brand)
             result = self.page.locator(f'#search-results [data-sku="{sku}"]')
             expect(result.locator("h3")).to_contain_text(brand)
             result.get_by_role("button").click()
