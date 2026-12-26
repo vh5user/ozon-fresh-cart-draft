@@ -174,14 +174,17 @@ def visible_draft(
 
     items = predictions_df[[*_CANDIDATE_KEY, "rank", "selected_for_draft", "is_new_item"]].reset_index(drop=True)
     if features_df is not None and set(_CANDIDATE_KEY).issubset(features_df):
-        signals = ["is_new_item", *_SUBSTITUTE_FEATURES, "feat_sku_category_id", "category", "semantic_signature"]
+        signals = ["is_new_item", *_SUBSTITUTE_FEATURES, "feat_sku_category_id"]
+        # Как в format_cart_output, при наличии каталога берем метаданные только из него.
+        if sku_catalog_df is None:
+            signals.extend(["category", "semantic_signature"])
         columns = [*_CANDIDATE_KEY, *(name for name in signals if name in features_df)]
         features = features_df[columns].drop_duplicates(_CANDIDATE_KEY)
         features = features.rename(columns={"is_new_item": "is_new_item_feature"})
         items = items.merge(features, on=_CANDIDATE_KEY, how="left")
     if sku_catalog_df is not None:
         metadata = [name for name in ("category", "semantic_signature") if name in sku_catalog_df]
-        items = items.drop(columns=metadata, errors="ignore").merge(
+        items = items.merge(
             sku_catalog_df[["sku", *metadata]], on="sku", how="left", validate="many_to_one"
         )
     if "category" not in items:

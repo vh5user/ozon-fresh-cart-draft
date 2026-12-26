@@ -47,6 +47,21 @@ class CartExplainerTest(unittest.TestCase):
         for frame, snapshot in zip((ranked, features, catalog), snapshots):
             assert_frame_equal(frame, snapshot)
 
+    def test_visible_draft_uses_only_catalog_signatures_when_catalog_is_provided(self) -> None:
+        from src.modeling_and_eval import evaluate_predictions
+
+        ranked, features, catalog = self._milk_pair()
+        features["semantic_signature"] = ["3.2", "1.5"]
+        history = [[{"sku": sku, "qty": 1}] for sku in (101, 102, 101)]
+        shown = CartExplainer(history=history).format_cart_output(ranked, features, catalog)
+        self.assertEqual([item["sku"] for item in shown["draft"]], [102])
+        options = {"sku_catalog_df": catalog, "history_by_session": {(11, 42): history}}
+        visible = visible_draft(ranked, features, **options)
+        self.assertEqual(visible["sku"].tolist(), [102])
+        actual = pd.DataFrame([{"session_id": 11, "user_client_id": 42, "sku": 101, "target": 1}])
+        self.assertEqual(evaluate_predictions(ranked, actual, features, **options)["recall"], 0)
+        self.assertCountEqual(visible_draft(ranked, features)["sku"], [101, 102])
+
     def test_uses_catalog_signature_when_semantic_group_is_unavailable(self) -> None:
         """При отсутствии группы сравниваем сигнатуры из каталога."""
         ranked, features, catalog = self._milk_pair()

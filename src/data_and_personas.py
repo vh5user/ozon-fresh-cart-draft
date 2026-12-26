@@ -19,7 +19,9 @@ EVENT_COLUMNS = ["user_client_id", "timestamp", "action_family", "action_type", 
 KEYS = ["session_id", "user_client_id"]
 SESSION_GAP_MINUTES = 60
 _EGG_NAME = re.compile(r"\bяйц[ао]\b")
-_EGG_GRADE = re.compile(r"\b[cс][оo0]\b")
+_EGG_GRADE = re.compile(r"\b[cс][оo0]\b", re.IGNORECASE)
+_MEASURE = re.compile(r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(кг|мл|г|л)\b")
+_AMOUNT = re.compile(r"\d+(?:\.\d+)?(?:мл|г|%)")
 
 
 def _normalized_text(value: object) -> str:
@@ -27,26 +29,31 @@ def _normalized_text(value: object) -> str:
     return "" if pd.isna(value) else " ".join(str(value).casefold().replace("ё", "е").split())
 
 
+def _measure(match: re.Match) -> str:
+    """Приводит величины к граммам и миллилитрам."""
+    number = Decimal(match[1].replace(",", "."))
+    if match[2] in {"кг", "л"}:
+        number *= 1000
+    unit = "г" if match[2] in {"кг", "г"} else "мл"
+    return f"{format(number.normalize(), 'f')} {unit}"
+
+
+def _is_preposition(match: re.Match) -> bool:
+    """Отличает «со специями» от «СО, 10 шт» до приведения к нижнему регистру."""
+    return match[0] in {"со", "Со"} and bool(re.match(r"\s+[а-яА-Я]", match.string[match.end():]))
+
+
 def _semantic_text(value: object) -> str:
     """Канонизирует единицы массы/объема и пунктуацию, сохраняет числа и признаки."""
     text = _normalized_text(value)
-
-    def measure(match: re.Match) -> str:
-        """Приводит величины к граммам и миллилитрам."""
-        number = Decimal(match[1].replace(",", "."))
-        unit = match[2]
-        if unit in {"кг", "л"}:
-            number *= 1000
-        unit = "г" if unit in {"кг", "г"} else "мл"
-        return f"{format(number.normalize(), 'f')} {unit}"
-
-    text = re.sub(r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(кг|мл|г|л)\b", measure, text)
+    if _EGG_NAME.search(text):
+        text = _normalized_text(_EGG_GRADE.sub(lambda m: m[0] if _is_preposition(m) else "с0", str(value)))
+    text = _MEASURE.sub(_measure, text)
     text = re.sub(r"(?<=\d),(?=\d)", ".", text)
     text = re.sub(r"(\d)\s*шт(?:ук[аи]?)?\b", r"\1 шт", text)
     if _EGG_NAME.search(text):
         text = re.sub(r"\bяйцо\b", "яйца", text)
         text = re.sub(r"\b(курин|перепелин)ое\b", r"\1ые", text)
-        text = _EGG_GRADE.sub("с0", text)
         text = re.sub(r"\bc([12])\b", r"с\1", text)
     return " ".join(re.findall(r"\d+(?:\.\d+)?\s*%|[\w]+(?:[.\-/][\w]+)*|[+×]", text)).replace(" %", "%")
 
@@ -492,40 +499,52 @@ class CatalogSearcher:
         if catalog_df["sku"].isna().any() or catalog_df["sku"].duplicated().any():
             raise ValueError("Каталог должен содержать уникальные непустые SKU.")
         self.catalog = catalog_df.sort_values("sku", kind="stable", ignore_index=True).copy()
-        self.names = self._normalize(self.catalog["sku_name"])
-        columns = ["sku", "sku_name", "category"] + (["brand"] if "brand" in self.catalog else [])
-        text = self.catalog["sku"].astype("string")
-        for column in columns[1:]:
-            text = text.str.cat(self.catalog[column].astype("string").fillna(""), sep=" ")
-        self.index = self._normalize(text)
+        self.names = self.catalog["sku_name"].map(self._normalize).astype("string")
+        text = self.catalog["sku"].astype("string").str.cat(self.names, sep=" ")
+        for column in ("category", "brand"):
+            if column in self.catalog:
+                text = text.str.cat(self.catalog[column].map(self._normalize), sep=" ")
+        self.index = text
+        # Код считываем из исходного названия. Категория может быть единственным
+        # признаком, что «Куриные СО» относятся к яйцам.
+        self.graded_eggs: set[int] = set()
+        self.other_codes: dict[str, set[int]] = {}
+        for row, name in self.catalog["sku_name"].items():
+            for match in _EGG_GRADE.finditer(str(name)):
+                if _is_preposition(match):
+                    continue
+                if _EGG_NAME.search(self.index.at[row]):
+                    self.graded_eggs.add(row)
+                else:
+                    self.other_codes.setdefault(match[0].casefold(), set()).add(row)
 
     @staticmethod
-    def _normalize(values: pd.Series) -> pd.Series:
-        text = (values.astype("string").fillna("").str.casefold().str.replace("ё", "е", regex=False)
-                .str.replace(r"\s+", " ", regex=True).str.strip())
-        # Уравниваем СО и С0 только в обозначении категории яиц. Границы слов
-        # проверяем в Python, чтобы они учитывали кириллицу и при хранении в PyArrow.
-        eggs = text.str.contains("яйц", regex=False)
-        if eggs.any():
-            text.loc[eggs] = text.loc[eggs].map(
-                lambda value: _EGG_GRADE.sub("с0", value) if _EGG_NAME.search(value) else value
-            )
-        return text
+    def _normalize(value: object) -> str:
+        """Сохраняет число и единицу как один фрагмент для поиска."""
+        text = _normalized_text(value)
+        text = _MEASURE.sub(lambda match: _measure(match).replace(" ", ""), text)
+        text = re.sub(r"(?<=\d),(?=\d)", ".", text)
+        text = re.sub(r"(?<=\d)\s+%", "%", text)
+        return re.sub(r"\bяйцо\b", "яйца", text)
 
-    def search(self, query: str, limit: int = 20) -> list[dict]:
-        """Возвращает JSON-совместимые sku/sku_name/category; приоритет точному SKU и названию."""
-        if not isinstance(query, str) or type(limit) is not int or limit < 0:
-            raise ValueError("query должен быть строкой, limit — неотрицательным целым числом.")
-        text = self._normalize(pd.Series([query])).iloc[0]
-        if not text or limit == 0:
-            return []
-        # Длинный фрагмент обычно сильнее сужает выдачу по полному справочнику.
+    def _matches(self, text: str) -> tuple[pd.Index, str]:
+        """Все строки для нормализованного запроса и его форма для сортировки."""
         matches = self.index
         words = text.split()
+        # Длинный фрагмент обычно сильнее сужает выдачу по полному справочнику.
         for word in sorted(set(words), key=lambda word: (-len(word), word)):
-            if word == "с0" and _EGG_NAME.search(text):
-                # Код серии вроде «С01» не обозначает категорию яиц.
-                found = matches.map(lambda value: _EGG_GRADE.search(value) is not None)
+            if _EGG_GRADE.fullmatch(word):
+                rows = self.graded_eggs
+                if len(words) > 1:
+                    # У соуса СО и С0 остаются разными кодами.
+                    rows = rows.union(self.other_codes.get(word, ()))
+                found = pd.Series(matches.index.isin(rows), index=matches.index)
+                if word == "со":
+                    phrase = re.search(r"\bсо [а-я]+", text)
+                    if phrase:
+                        found |= matches.str.contains(phrase[0], regex=False)
+            elif _AMOUNT.fullmatch(word):
+                found = matches.str.contains(rf"(?:^|[^0-9.]){re.escape(word)}(?:$|[^а-я0-9])")
             else:
                 found = matches.str.contains(word, regex=False)
             # Без прямых совпадений пробуем именительный падеж («колбасу», «колбаса»).
@@ -536,12 +555,23 @@ class CatalogSearcher:
                 words = [noun if part == word else part for part in words]
             matches = matches.loc[found]
             if matches.empty:
-                return []
-        text = " ".join(words)
-        found = self.catalog.loc[matches.index, ["sku", "sku_name", "category"]].copy()
+                break
+        return matches.index, " ".join(words)
+
+    def search(self, query: str, limit: int = 20) -> list[dict]:
+        """Возвращает JSON-совместимые sku/sku_name/category с приоритетом точного SKU и названия."""
+        if not isinstance(query, str) or type(limit) is not int or limit < 0:
+            raise ValueError("Ожидается строка query и неотрицательное целое число limit.")
+        text = self._normalize(query)
+        if not text or limit == 0:
+            return []
+        rows, text = self._matches(text)
+        if rows.empty:
+            return []
+        found = self.catalog.loc[rows, ["sku", "sku_name", "category"]].copy()
         found["priority"] = (found["sku"].astype(str).eq(text).astype(int) * 3
-                             + self.names.loc[matches.index].eq(text).astype(int) * 2
-                             + self.names.loc[matches.index].str.startswith(text).astype(int))
+                             + self.names.loc[rows].eq(text).astype(int) * 2
+                             + self.names.loc[rows].str.startswith(text).astype(int))
         return found.sort_values(["priority", "sku"], ascending=[False, True]).head(limit).drop(columns="priority").to_dict("records")
 
 
@@ -552,19 +582,17 @@ def _match_queries(searches: pd.DataFrame, first: pd.DataFrame, searcher: Catalo
     проверяем совпадение без обрезки выдачи. Один запрос может подойти нескольким SKU.
     """
     searches = searches.copy()
-    searches["query"] = searcher._normalize(searches["search_query"])
+    searches["query"] = searches["search_query"].map(searcher._normalize)
     searches = searches.loc[searches["query"].ne(""), [*KEYS, "timestamp", "action_type", "query"]]
-    # Сравниваем только с товарами пользователя, сохраняя кратность событий после отбора.
+    # Сопоставляем каждый запрос один раз, затем восстанавливаем кратность событий.
     keys = ["user_client_id", "query"]
     products = first.groupby("user_client_id")["sku"].agg(list).to_dict()
-    index = dict(zip(searcher.catalog["sku"], searcher.index))
     matches = []
-    for user, query in searches[keys].drop_duplicates().itertuples(index=False, name=None):
-        words = query.split()
-        for sku in products.get(user, []):
-            text = index.get(sku, "")
-            if all(word in text for word in words):
-                matches.append((user, query, sku))
+    for query, group in searches.groupby("query", sort=False):
+        rows, _ = searcher._matches(query)
+        skus = set(searcher.catalog.loc[rows, "sku"])
+        for user in group["user_client_id"].unique():
+            matches.extend((user, query, sku) for sku in products.get(user, []) if sku in skus)
     if not matches:
         return searches.iloc[:0].drop(columns="query").assign(sku=np.int64(0))
     return searches.merge(pd.DataFrame(matches, columns=[*keys, "sku"]), on=keys).drop(columns="query")
@@ -587,10 +615,10 @@ def interest_before_first_add(
     first["sku"] = first["sku"].astype("int64")
 
     actions = ("view", "click", "favorite", "search")
-    mask = events["session_id"].isin(train["session_id"]) & events["action_type"].isin(actions)
-    direct = events.loc[mask & events["sku"].notna(), [*columns, "action_type"]]
-    queries = events.loc[mask & events["action_type"].eq("search") & events["sku"].isna(),
-                         [*KEYS, "timestamp", "action_type", "search_query"]]
+    actions_in_train = events.loc[events["action_type"].isin(actions)].merge(train[KEYS], on=KEYS, validate="many_to_one")
+    direct = actions_in_train.loc[actions_in_train["sku"].notna(), [*columns, "action_type"]]
+    without_sku = actions_in_train["action_type"].eq("search") & actions_in_train["sku"].isna()
+    queries = actions_in_train.loc[without_sku, [*KEYS, "timestamp", "action_type", "search_query"]]
     matches = _match_queries(queries, first, searcher)
     signals = pd.concat([direct, matches], ignore_index=True)
     linked = signals.merge(first, on=user_sku, validate="many_to_one")

@@ -248,6 +248,64 @@ class DataTests(unittest.TestCase):
                 self.assertEqual([item["sku"] for item in search.search("соус С0")], [200])
                 self.assertEqual(search.search("соус С0 5оо"), [])
 
+    def test_short_egg_queries_preserve_prepositions_and_other_codes(self) -> None:
+        catalog = pd.DataFrame({
+            "sku": [1, 2, 3, 4, 5, 6],
+            "sku_name": ["Яйца куриные СО, Волжанин", "Яйца куриные С0", "Яйца куриные С1 со специями",
+                         "Яйца куриные С1, серия С01", "Соус СО", "Соус С0"],
+            "category": ["Яйца"] * 4 + ["Соусы"] * 2,
+        })
+        search = CatalogSearcher(catalog)
+        for grade in ("СО", "С0", "CO", "C0", "со"):
+            for phrase in ("яйца", "куриные"):
+                self.assertEqual([r["sku"] for r in search.search(f"{phrase} {grade}")], [1, 2])
+            self.assertEqual([r["sku"] for r in search.search(f"{grade} Волжанин")], [1])
+        self.assertEqual([r["sku"] for r in search.search("Яйца куриные СО, Волжанин")], [1])
+        self.assertEqual([r["sku"] for r in search.search("соус СО")], [5])
+        self.assertEqual([r["sku"] for r in search.search("соус С0")], [6])
+        self.assertEqual([r["sku"] for r in search.search("Яйца куриные С1 со специями")], [3])
+
+    def test_measurements_match_complete_values_and_preserve_sku(self) -> None:
+        search = CatalogSearcher(pd.DataFrame({
+            "sku": [1, 2, 3, 4, 5, 1000],
+            "sku_name": ["Молоко 1 л, 3,2%", "Молоко 1000мл 3.2 %", "Молоко 950 мл",
+                         "Молоко 11 л", "Молоко 0,1л", "Торт Птичье молоко 13,2%"],
+            "category": "Продукты",
+        }))
+        for unit in ("1 л", "1л", "1000 мл", "1000мл", "3,2%", "3.2%"):
+            self.assertCountEqual([row["sku"] for row in search.search("молоко " + unit)], [1, 2], unit)
+        self.assertEqual(search.search("1000")[0]["sku"], 1000)
+
+    def test_grade_uses_egg_category_and_excludes_other_products_with_prepositions(self) -> None:
+        search = CatalogSearcher(pd.DataFrame({
+            "sku": [1, 2], "sku_name": ["Куриные СО 10 шт, Волжанин", "Колбаски куриные со специями, 10 шт"],
+            "category": ["Яйца", "Колбаски"],
+        }))
+        for query in ("куриные СО", "куриные С0", "СО Волжанин", "СО 10 шт"):
+            self.assertEqual([row["sku"] for row in search.search(query)], [1], query)
+        self.assertEqual([row["sku"] for row in search.search("со специями")], [2])
+
+    def test_interest_uses_full_catalog_matches_only_for_train_visits(self) -> None:
+        search = CatalogSearcher(pd.DataFrame({
+            "sku": range(1, 23), "sku_name": ["Колбаса Докторская"] * 21 + ["Яйца С1, серия С01"],
+            "category": ["Колбасы"] * 21 + ["Яйца"],
+        }))
+        self.assertEqual(len(search.search("колбасу")), 20)
+        raw = raw_events([(1, "2024-03-01 10:00", "search", None), (1, "2024-03-01 10:01", "search", None),
+                          (1, "2024-03-01 10:02", "search", None), (1, "2024-03-02 10:00", "search", None),
+                          (1, "2024-03-02 10:01", "to_cart", 21), (1, "2024-03-02 10:02", "to_cart", 22),
+                          (2, "2024-03-01 10:03", "view", 21), (2, "2024-03-02 10:00", "to_cart", 21)])
+        raw.loc[:3, "search_query"] = ["колбасу", "колбасу", "яйца С0", "колбасу"]
+        events = clean_events(raw)
+        events["session_id"] = events["timestamp"].dt.day
+        meta = events.groupby(["session_id", "user_client_id"], as_index=False).agg(session_start_ts=("timestamp", "min"))
+        meta["split"] = np.where((meta.user_client_id == 2) & (meta.session_id == 1), "val", "train")
+        counts = interest_before_first_add(events, meta, search).set_index(["user_client_id", "sku"])
+        self.assertEqual(counts.loc[(1, 21), "search_count"], 2)
+        self.assertEqual(counts.loc[(1, 21), "search_same_session_count"], 1)
+        self.assertEqual(counts.loc[(1, 22), "search_count"], 0)
+        self.assertEqual(counts.loc[(2, 21), "view_count"], 0)
+
     def test_search_accepts_accusative_when_literal_product_name_is_missing(self) -> None:
         catalog = pd.DataFrame({
             "sku": [1, 2, 3, 4], "sku_name": ["Колбаса Докторская", "Колбаса Салями", "Паста к супу", "Вода"],

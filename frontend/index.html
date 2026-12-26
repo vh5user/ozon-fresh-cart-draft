@@ -55,8 +55,8 @@
         <strong id="player-title"></strong>
         <p id="player-gap" class="section-hint"></p>
         <div class="player-buttons">
-          <button type="button" class="button button-outline" id="previous-visit">Предыдущий визит</button>
-          <button type="button" class="button button-outline" id="next-visit">Следующий визит</button>
+          <button type="button" class="button button-outline" id="previous-visit">Предыдущий визит профиля</button>
+          <button type="button" class="button button-outline" id="next-visit">Следующий визит профиля</button>
         </div>
         <p id="player-delta" class="section-hint"></p>
       </div>
@@ -68,10 +68,15 @@
         <section class="panel draft-panel" aria-labelledby="draft-title">
           <div class="section-heading"><h2 id="draft-title">Черновик корзины</h2><span id="draft-count" class="count-badge">0 поз.</span></div>
           <div id="draft-items" class="product-list"></div>
+          <section id="removed-products" aria-labelledby="removed-title" hidden>
+            <h3 id="removed-title">Убрали из корзины</h3>
+            <ul id="removed-items"></ul>
+          </section>
           <p id="cart-message" class="sr-only" role="status"></p>
         </section>
         <section class="explore-section" aria-labelledby="explore-title">
           <h2 id="explore-title">Вам также может понравиться</h2>
+          <p class="section-hint" id="explore-hint" hidden>Пока нет истории покупок, показываем товары из каталога. Нажмите «+», чтобы добавить товар в корзину.</p>
           <div id="explore-items" class="explore-grid"></div>
         </section>
         <section class="panel history-panel" aria-labelledby="history-title">
@@ -80,7 +85,7 @@
         </section>
       </div>
 
-      <aside class="cart-tools" aria-label="Поиск и следующий визит">
+      <aside class="cart-tools" aria-label="Поиск и оформление покупки">
         <section class="panel search-panel" aria-labelledby="search-title">
           <h2 id="search-title">Поиск по каталогу</h2>
           <form id="catalog-form" role="search">
@@ -95,7 +100,7 @@
           </form>
         </section>
         <section class="panel checkout-panel" aria-labelledby="checkout-title">
-          <h2 id="checkout-title">Следующий визит</h2>
+          <h2 id="checkout-title">Оформление покупки</h2>
           <form id="purchase-form">
             <label for="days-passed">Сдвиг времени до следующего демовизита</label>
             <div class="days-field"><input id="days-passed" type="number" min="1" step="1" value="7" required disabled><span aria-hidden="true">дн.</span></div>

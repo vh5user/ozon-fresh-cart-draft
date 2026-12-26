@@ -176,6 +176,9 @@ panel.addEventListener("close", () => {
 });
 
 const draftItems = document.querySelector("#draft-items");
+const removedItems = document.querySelector("#removed-items");
+const exploreTitle = document.querySelector("#explore-title");
+const exploreHint = document.querySelector("#explore-hint");
 const exploreItems = document.querySelector("#explore-items");
 const draftCount = document.querySelector("#draft-count");
 const cartMessage = document.querySelector("#cart-message");
@@ -204,6 +207,8 @@ const reasonLabels = new Map([
 const percentFormat = new Intl.NumberFormat("ru-RU", { style: "percent", maximumFractionDigits: 1 });
 let session = null;
 let cart = new Map();
+const removedProducts = new Map();
+let starterSelection = false;
 let busy = false;
 let pendingPurchase = null;
 let needsNewSession = false;
@@ -292,33 +297,42 @@ function actionButton(label, className, description, click) {
   return button;
 }
 
+function productLabel(product) {
+  return `${product.sku_name} (SKU ${product.sku})`;
+}
+
+function productCategory(product) {
+  return element("span", "category", `${product.category} | SKU ${product.sku}`);
+}
+
 function renderProduct(product, inCart) {
   const card = element("article", inCart ? "product-row" : "explore-card");
   card.dataset.block = inCart ? "draft" : "explore";
   card.dataset.sku = product.sku;
   const info = element("div", "product-info");
-  info.append(element("span", "category", product.category), element("h3", "", product.sku_name));
-  if (product.reason_tag) {
+  info.append(productCategory(product), element("h3", "", product.sku_name));
+  if (product.reason_tag && !starterSelection) {
     const label = reasonLabels.get(product.reason_tag) || "Рекомендация";
     info.append(element("span", "reason-badge", label), element("p", "reason-text", product.reason_text));
   }
   card.append(productIcon(product), info);
   if (!inCart) {
-    const add = actionButton("+", "add-button", `Добавить ${product.sku_name}`, () => addProduct(product, 1, true));
+    const add = actionButton("+", "add-button", `Добавить ${productLabel(product)}`, () => addProduct(product, 1, true));
     add.disabled = !canEdit();
     card.append(add);
     return card;
   }
   const actions = element("div", "product-actions");
   const quantity = element("div", "quantity");
-  const minus = actionButton("−", "", `Уменьшить количество: ${product.sku_name}`, () => changeQuantity(product.sku, -1));
-  const plus = actionButton("+", "", `Увеличить количество: ${product.sku_name}`, () => changeQuantity(product.sku, 1));
-  const remove = actionButton("Убрать", "remove-button", `Убрать ${product.sku_name}`, () => {
+  const minus = actionButton("−", "", `Уменьшить количество: ${productLabel(product)}`, () => changeQuantity(product.sku, -1));
+  const plus = actionButton("+", "", `Увеличить количество: ${productLabel(product)}`, () => changeQuantity(product.sku, 1));
+  const remove = actionButton("Убрать", "remove-button", `Убрать ${productLabel(product)}`, () => {
     if (!canEdit()) return;
+    removedProducts.set(product.sku, product);
     cart.delete(product.sku);
     updateCart();
-    draftItems.querySelector(".quantity button:not(:disabled)")?.focus({ preventScroll: true });
-    cartMessage.textContent = `Удалено: ${product.sku_name}.`;
+    removedItems.querySelector(`[data-sku="${product.sku}"] button`)?.focus({ preventScroll: true });
+    cartMessage.textContent = `Удалено: ${productLabel(product)}.`;
   });
   minus.dataset.quantityChange = "-1";
   plus.dataset.quantityChange = "1";
@@ -329,6 +343,21 @@ function renderProduct(product, inCart) {
   actions.append(quantity, remove);
   card.append(actions);
   return card;
+}
+
+function renderRemovedProducts() {
+  document.querySelector("#removed-products").hidden = !removedProducts.size;
+  removedItems.replaceChildren(...Array.from(removedProducts.values(), product => {
+    const row = element("li", "");
+    row.dataset.sku = product.sku;
+    const label = `${productLabel(product)}, ${product.qty} шт.`;
+    const restore = actionButton("Вернуть", "button button-outline", `Вернуть ${label}`, () => {
+      addProduct(product, product.qty, true);
+    });
+    restore.disabled = !canEdit();
+    row.append(element("span", "product-info", label), restore);
+    return row;
+  }));
 }
 
 function updateCart() {
@@ -344,9 +373,9 @@ function updateCart() {
   const suggestions = (session?.explore || []).slice(0, 2);
   if (suggestions.length) quickAdd.append(element("span", "", "Быстро добавить"));
   for (const product of suggestions) {
-    const button = actionButton(`+ ${product.sku_name}`, "quick-item", `Быстро добавить ${product.sku_name}`, () => {
+    const button = actionButton(`+ ${productLabel(product)}`, "quick-item", `Быстро добавить ${productLabel(product)}`, () => {
       if (addProduct(product, 1)) {
-        showStatus(scenarioStatus, `В корзине: ${product.sku_name}, ${cart.get(product.sku).qty} шт.`, "success");
+        showStatus(scenarioStatus, `В корзине: ${productLabel(product)}, ${cart.get(product.sku).qty} шт.`, "success");
         quickAdd.querySelector(`[data-sku="${product.sku}"]`)?.focus({ preventScroll: true });
       }
     });
@@ -355,13 +384,16 @@ function updateCart() {
     quickAdd.append(button);
   }
   draftCount.textContent = `${cart.size} поз.`;
-  const recommendations = session?.explore.filter(item => !cart.has(item.sku)) || [];
+  renderRemovedProducts();
+  const recommendations = session?.explore.filter(item => !cart.has(item.sku) && !removedProducts.has(item.sku)) || [];
+  exploreTitle.textContent = starterSelection ? "Товары для первой покупки" : "Вам также может понравиться";
+  exploreHint.hidden = !starterSelection || !recommendations.length;
   if (!session) {
     draftItems.replaceChildren(element("p", "empty-state", "Черновик появится после запуска сессии."));
     exploreItems.replaceChildren();
   } else {
     draftItems.replaceChildren(...(cart.size ? Array.from(cart.values(), item => renderProduct(item, true)) :
-      [element("p", "empty-state", "Черновик пуст. Найдите товар в каталоге или добавьте его из рекомендаций.")]));
+      [element("p", "empty-state", "Черновик пуст. Добавьте товар из каталога или из подборки ниже.")]));
     exploreItems.replaceChildren(...(recommendations.length ? recommendations.map(item => renderProduct(item, false)) :
       [element("p", "empty-state", "На этот визит дополнительных предложений нет.")]));
   }
@@ -373,7 +405,7 @@ function updateCart() {
   restartButton.hidden = !needsNewSession && !(pendingPurchase && !busy);
 }
 
-function addProduct(product, amount, fromExplore = false) {
+function addProduct(product, amount, focusInCart = false) {
   if (!canEdit()) return false;
   const previous = cart.get(product.sku);
   const qty = (previous?.qty || 0) + amount;
@@ -381,11 +413,12 @@ function addProduct(product, amount, fromExplore = false) {
     cartMessage.textContent = "Слишком большое количество товара.";
     return false;
   }
-  const recommendation = session.explore.find(item => item.sku === product.sku);
+  const recommendation = removedProducts.get(product.sku) || session.explore.find(item => item.sku === product.sku);
+  removedProducts.delete(product.sku);
   cart.set(product.sku, { ...(previous || recommendation || product), qty });
   updateCart();
-  if (fromExplore) draftItems.querySelector(`[data-sku="${product.sku}"] [data-quantity-change="1"]`)?.focus();
-  cartMessage.textContent = `Добавлено: ${product.sku_name}, ${amount} шт.`;
+  if (focusInCart) draftItems.querySelector(`[data-sku="${product.sku}"] [data-quantity-change="1"]`)?.focus();
+  cartMessage.textContent = `Добавлено: ${productLabel(product)}, ${amount} шт.`;
   return true;
 }
 
@@ -399,7 +432,7 @@ function changeQuantity(sku, delta) {
   const row = draftItems.querySelector(`[data-sku="${sku}"]`);
   const control = row.querySelector(`[data-quantity-change="${delta}"]:not(:disabled)`) || row.querySelector(".remove-button");
   control.focus({ preventScroll: true });
-  cartMessage.textContent = `${product.sku_name}: ${qty} шт.`;
+  cartMessage.textContent = `${productLabel(product)}: ${qty} шт.`;
 }
 
 function renderSessionDetails(headers) {
@@ -439,6 +472,11 @@ function renderSessionDetails(headers) {
 
 function acceptSession(data, headers) {
   session = data;
+  removedProducts.clear();
+  cartMessage.textContent = "";
+  starterSelection = headers.get("X-Catalog-Source") === "demo" && session.model_telemetry.is_cold_start &&
+    !session.history_summary.length && !session.draft.length && session.explore.length > 0 &&
+    session.explore.every(item => item.reason_tag === "model_score" && item.pred_prob === 0);
   cart = new Map(session.draft.map(product => [product.sku, { ...product, qty: product.recommended_qty }]));
   renderSessionDetails(headers);
 }
@@ -458,22 +496,33 @@ function clearSearch() {
   searchQuantity.value = "1";
 }
 
+function confirmCartReset() {
+  if (!session) return true;
+  if (pendingPurchase) {
+    return window.confirm("Покупка пока не подтверждена. Начать новую сессию без повтора запроса?");
+  }
+  const changed = cart.size !== session.draft.length ||
+    session.draft.some(item => cart.get(item.sku)?.qty !== item.recommended_qty);
+  return !changed || window.confirm("При переходе изменения в корзине пропадут. Продолжить без покупки?");
+}
+
 async function startSession() {
-  if (busy) return;
+  if (busy || !confirmCartReset()) return;
   busy = true;
-  needsNewSession = false;
-  pendingPurchase = null;
   updateCart();
   clearSearch();
   showStatus(sessionStatus, "Открываем сессию…");
   showStatus(purchaseStatus, "");
   try {
     const { data, headers } = await requestJson("/api/session/init", { body: {} });
+    validateSession(data);
     resetScenarioView();
-    acceptSession(validateSession(data), headers);
+    needsNewSession = false;
+    pendingPurchase = null;
+    acceptSession(data, headers);
     showStatus(sessionStatus, "Сессия открыта.", "success");
   } catch (error) {
-    needsNewSession = true;
+    if (!session) needsNewSession = true;
     showStatus(sessionStatus, error.status === 404 ? "Маршрут запуска сессии недоступен. Проверьте версию сервера." :
       "Не удалось открыть сессию. Проверьте сервер и попробуйте снова.", "error");
   } finally {
@@ -487,15 +536,15 @@ function renderSearch(products) {
     const row = element("li", "search-result");
     row.dataset.sku = product.sku;
     const info = element("div", "product-info");
-    info.append(element("h3", "", product.sku_name), element("p", "category", product.category));
-    const add = actionButton("+", "add-button", `Добавить ${product.sku_name} из каталога`, () => {
+    info.append(element("h3", "", product.sku_name), productCategory(product));
+    const add = actionButton("+", "add-button", `Добавить ${productLabel(product)} из каталога`, () => {
       if (!searchQuantity.reportValidity()) return;
       if (!positiveInteger(searchQuantity.valueAsNumber)) {
         showStatus(catalogStatus, "Введите целое положительное количество.", "error");
         return;
       }
       if (addProduct(product, searchQuantity.valueAsNumber)) {
-        showStatus(catalogStatus, `В корзине: ${product.sku_name}, ${cart.get(product.sku).qty} шт.`, "success");
+        showStatus(catalogStatus, `В корзине: ${productLabel(product)}, ${cart.get(product.sku).qty} шт.`, "success");
       } else {
         showStatus(catalogStatus, "Количество товара слишком большое.", "error");
       }
@@ -659,7 +708,7 @@ function resetScenarioView() {
 }
 
 async function scenario(action) {
-  if (busy || pendingPurchase) return;
+  if (busy || pendingPurchase || !confirmCartReset()) return;
   busy = true;
   updateCart();
   clearSearch();
@@ -695,10 +744,10 @@ function draftDifference(before, after, explainInterval = false) {
   const removed = before.filter(item => !next.has(item.sku));
   const changed = after.filter(item => old.has(item.sku) && old.get(item.sku).recommended_qty !== item.recommended_qty);
   const parts = [];
-  if (added.length) parts.push("Появилось: " + added.map(item => item.sku_name).join(", "));
-  if (removed.length) parts.push("Больше нет: " + removed.map(item => item.sku_name).join(", "));
+  if (added.length) parts.push("Появилось: " + added.map(productLabel).join(", "));
+  if (removed.length) parts.push("Больше нет: " + removed.map(productLabel).join(", "));
   if (changed.length) parts.push("Другое количество: " + changed.map(item =>
-    `${item.sku_name} (${old.get(item.sku).recommended_qty} → ${item.recommended_qty})`).join(", "));
+    `${productLabel(item)} (${old.get(item.sku).recommended_qty} → ${item.recommended_qty})`).join(", "));
   if (parts.length) return parts.join(". ") + ".";
   const hint = explainInterval ?
     " При разных интервалах модель time_decay может предложить те же товары. Попробуйте «Одна база, разные добавки»." : "";
@@ -739,13 +788,13 @@ function launchProfile(profile, position) {
 function comparisonCard(label, products, result, days) {
   const card = element("article", "variant");
   card.append(element("h3", "", label),
-    element("p", "section-hint", `Покупка: ${products.map(item => item.sku_name).join(", ")} · Интервал: ${days} дн.`),
+    element("p", "section-hint", `Покупка: ${products.map(productLabel).join(", ")} · Интервал: ${days} дн.`),
     element("p", "section-hint", `Черновик на ${dateLabel(result.current_virtual_date)}`));
   const rows = element("ul", "");
   for (const item of result.draft) {
     const row = element("li", "");
     row.dataset.sku = item.sku;
-    row.append(productIcon(item), element("span", "", `${item.sku_name} · ${item.recommended_qty} шт.`));
+    row.append(productIcon(item), element("span", "", `${productLabel(item)}, ${item.recommended_qty} шт.`));
     rows.append(row);
   }
   card.append(rows.childElementCount ? rows : element("p", "empty-state", "Черновик пуст."));
@@ -776,7 +825,7 @@ async function compareVisits(byDays) {
     results.push(result);
   }
   const names = byDays ? ["Через 1 день", "Через 7 дней"] :
-    baskets.map(items => `Добавка: ${items[1].sku_name}`);
+    baskets.map(items => `Добавка: ${productLabel(items[1])}`);
   const grid = element("div", "comparison-grid");
   results.forEach(({ data }, i) => grid.append(comparisonCard(names[i], baskets[i], data, days[i])));
   const explainInterval = byDays && results.every(({ data }) => data.model_telemetry.model_version === "time_decay");
