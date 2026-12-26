@@ -276,6 +276,15 @@ class DataTests(unittest.TestCase):
             self.assertCountEqual([row["sku"] for row in search.search("молоко " + unit)], [1, 2], unit)
         self.assertEqual(search.search("1000")[0]["sku"], 1000)
 
+    def test_grade_uses_egg_category_and_excludes_other_products_with_prepositions(self) -> None:
+        search = CatalogSearcher(pd.DataFrame({
+            "sku": [1, 2], "sku_name": ["Куриные СО 10 шт, Волжанин", "Колбаски куриные со специями, 10 шт"],
+            "category": ["Яйца", "Колбаски"],
+        }))
+        for query in ("куриные СО", "куриные С0", "СО Волжанин", "СО 10 шт"):
+            self.assertEqual([row["sku"] for row in search.search(query)], [1], query)
+        self.assertEqual([row["sku"] for row in search.search("со специями")], [2])
+
     def test_interest_uses_full_catalog_matches_only_for_train_visits(self) -> None:
         search = CatalogSearcher(pd.DataFrame({
             "sku": range(1, 23), "sku_name": ["Колбаса Докторская"] * 21 + ["Яйца С1, серия С01"],

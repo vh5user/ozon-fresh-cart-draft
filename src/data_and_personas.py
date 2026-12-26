@@ -38,23 +38,16 @@ def _measure(match: re.Match) -> str:
     return f"{format(number.normalize(), 'f')} {unit}"
 
 
-def _product_grades(value: object) -> str:
-    """В названии яиц отличаем категорию СО от предлога перед словом."""
-    text = "" if pd.isna(value) else str(value)
-    if not _EGG_NAME.search(text.casefold()):
-        return text
-
-    def grade(match: re.Match) -> str:
-        if match[0] in {"со", "Со"} and re.match(r"\s+[а-яА-Я]", text[match.end():]):
-            return match[0]
-        return "с0"
-
-    return _EGG_GRADE.sub(grade, text)
+def _is_preposition(match: re.Match) -> bool:
+    """Отличает «со специями» от «СО, 10 шт» до приведения к нижнему регистру."""
+    return match[0] in {"со", "Со"} and bool(re.match(r"\s+[а-яА-Я]", match.string[match.end():]))
 
 
 def _semantic_text(value: object) -> str:
     """Канонизирует единицы массы/объема и пунктуацию, сохраняет числа и признаки."""
-    text = _normalized_text(_product_grades(value))
+    text = _normalized_text(value)
+    if _EGG_NAME.search(text):
+        text = _normalized_text(_EGG_GRADE.sub(lambda m: m[0] if _is_preposition(m) else "с0", str(value)))
     text = _MEASURE.sub(_measure, text)
     text = re.sub(r"(?<=\d),(?=\d)", ".", text)
     text = re.sub(r"(\d)\s*шт(?:ук[аи]?)?\b", r"\1 шт", text)
@@ -512,12 +505,23 @@ class CatalogSearcher:
             if column in self.catalog:
                 text = text.str.cat(self.catalog[column].map(self._normalize), sep=" ")
         self.index = text
-        self.eggs = self.index.map(lambda value: bool(_EGG_NAME.search(value))).astype(bool)
+        # Код считываем из исходного названия. Категория может быть единственным
+        # признаком, что «Куриные СО» относятся к яйцам.
+        self.graded_eggs: set[int] = set()
+        self.other_codes: dict[str, set[int]] = {}
+        for row, name in self.catalog["sku_name"].items():
+            for match in _EGG_GRADE.finditer(str(name)):
+                if _is_preposition(match):
+                    continue
+                if _EGG_NAME.search(self.index.at[row]):
+                    self.graded_eggs.add(row)
+                else:
+                    self.other_codes.setdefault(match[0].casefold(), set()).add(row)
 
     @staticmethod
     def _normalize(value: object) -> str:
         """Сохраняет число и единицу как один фрагмент для поиска."""
-        text = _normalized_text(_product_grades(value))
+        text = _normalized_text(value)
         text = _MEASURE.sub(lambda match: _measure(match).replace(" ", ""), text)
         text = re.sub(r"(?<=\d),(?=\d)", ".", text)
         text = re.sub(r"(?<=\d)\s+%", "%", text)
@@ -530,15 +534,15 @@ class CatalogSearcher:
         # Длинный фрагмент обычно сильнее сужает выдачу по полному справочнику.
         for word in sorted(set(words), key=lambda word: (-len(word), word)):
             if _EGG_GRADE.fullmatch(word):
-                # Только у яиц ищем каноническую категорию. Для прочих товаров
-                # сохраняем различие кодов, например «Соус СО» и «Соус С0».
-                eggs = self.eggs.loc[matches.index]
-                found = eggs & matches.str.contains(r"(?:^|[^а-яa-z0-9_])с0(?:$|[^а-яa-z0-9_])")
+                rows = self.graded_eggs
                 if len(words) > 1:
-                    found |= ~eggs & matches.str.contains(rf"(?:^|[^а-яa-z0-9_]){word}(?:$|[^а-яa-z0-9_])")
-                phrase = re.search(r"\bсо [а-я]+", text)
-                if word == "со" and phrase:
-                    found |= matches.str.contains(phrase[0], regex=False)
+                    # У соуса СО и С0 остаются разными кодами.
+                    rows = rows.union(self.other_codes.get(word, ()))
+                found = pd.Series(matches.index.isin(rows), index=matches.index)
+                if word == "со":
+                    phrase = re.search(r"\bсо [а-я]+", text)
+                    if phrase:
+                        found |= matches.str.contains(phrase[0], regex=False)
             elif _AMOUNT.fullmatch(word):
                 found = matches.str.contains(rf"(?:^|[^0-9.]){re.escape(word)}(?:$|[^а-я0-9])")
             else:
