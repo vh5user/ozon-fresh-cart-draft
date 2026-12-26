@@ -19,6 +19,7 @@ from sklearn.isotonic import IsotonicRegression
 from sklearn.metrics import brier_score_loss
 
 from src.contracts import CONTRACT_SCHEMAS, FEATURE_PREFIXES, generate_synthetic_benchmark, validate_contract
+from src.explainer import HistoryBySession, visible_draft
 
 _SESSION_KEY = ["session_id", "user_client_id"]
 _FEATURE_SCHEMA_VERSION = 1  # У знакомых товаров feat_u2s_collab_score равен нулю.
@@ -71,7 +72,7 @@ class CartRanker:
     """
     Полная 8-этапная эволюция алгоритма формирования черновика корзины:
       1. last_cart (последняя непустая корзина, fixed_k=6)
-      2. time_decay (fixed_k=6)
+      2. time_decay (динамический размер, как на стенде без весов)
       3. ml_boosting (fixed_k=6, циклы потребления)
       4. ml_boosting (dynamic_utility)
       5. + индивидуальный фильтр субститутов
@@ -120,6 +121,11 @@ class CartRanker:
         self.model_: Any = None
         self.calibrator_: IsotonicRegression | None = None
         self.is_fitted_: bool = False
+
+    @classmethod
+    def time_decay(cls) -> "CartRanker":
+        """Общая базовая модель для стенда без весов и второго этапа оценки."""
+        return cls(model_type="time_decay", sizing_strategy="dynamic_utility")
 
     def _select_feature_cols(self, df: pd.DataFrame) -> list[str]:
         all_feats = [col for col in df.columns if col.startswith(FEATURE_PREFIXES)]
@@ -210,6 +216,13 @@ class CartRanker:
             if "feat_u2s_time_decay" in df.columns and "feat_u2s_buy_rate" in df.columns:
                 td = df["feat_u2s_time_decay"].fillna(0.0).to_numpy(dtype=np.float32)
                 br = df["feat_u2s_buy_rate"].fillna(0.0).to_numpy(dtype=np.float32)
+                # Относительный вес истории не меняется при переносе даты визита.
+                # Считаем полные дни. К середине обычного интервала вес восстанавливается.
+                if {"feat_cycle_days_since_last", "feat_cycle_avg_interval"}.issubset(df.columns):
+                    days = pd.Series(np.floor(df["feat_cycle_days_since_last"]), index=df.index)
+                    interval = df["feat_cycle_avg_interval"]
+                    readiness = (2 * days / interval.where(interval > 0)).clip(0, 1).fillna(1)
+                    td = td * readiness.to_numpy(dtype=np.float32)
                 return np.clip(0.55 * br + 0.45 * td, 0.0, 1.0).astype(np.float32)
             return np.clip(df["candidate_raw_score"].to_numpy(dtype=np.float32), 0.0, 1.0)
 
@@ -343,8 +356,10 @@ def evaluate_predictions(
     features_df: pd.DataFrame | None = None,
     *,
     sessions_df: pd.DataFrame | None = None,
+    sku_catalog_df: pd.DataFrame | None = None,
+    history_by_session: HistoryBySession | None = None,
 ) -> dict[str, float]:
-    """Реестр учитывает и визиты без кандидатов и покупок. Без него видны только визиты из входных таблиц."""
+    """Оценивает видимый черновик. Реестр учитывает и визиты без кандидатов и покупок."""
     validate_contract(predictions_df, "ranked_predictions_df")
     validate_contract(actual_targets_df, "session_targets")
 
@@ -356,6 +371,17 @@ def evaluate_predictions(
     else:
         _check_session_coverage(sessions_df, predictions_df, actual_targets_df, features_df)
     all_sessions = sessions_df[_SESSION_KEY].drop_duplicates()
+    draft = visible_draft(predictions_df, features_df, sku_catalog_df=sku_catalog_df,
+                          history_by_session=history_by_session)
+    return _draft_metrics(draft, actual_targets_df, features_df, all_sessions)
+
+
+def _draft_metrics(
+    draft_df: pd.DataFrame,
+    actual_targets_df: pd.DataFrame,
+    features_df: pd.DataFrame | None,
+    all_sessions: pd.DataFrame,
+) -> dict[str, float]:
     if len(all_sessions) == 0:
         return {
             "acceptance_rate": 0.0, "rejection_rate": 0.0, "utility_size": 0.0,
@@ -363,7 +389,7 @@ def evaluate_predictions(
             "net_saved_actions": 0.0, "substitute_dup_rate": 0.0, "exploration_hit_rate": 0.0,
         }
 
-    draft_df = predictions_df[predictions_df["selected_for_draft"] == 1][["session_id", "user_client_id", "sku", "is_new_item"]].drop_duplicates(["session_id", "user_client_id", "sku"])
+    draft_df = draft_df[[*_SESSION_KEY, "sku", "is_new_item"]]
     actual_df = actual_targets_df[actual_targets_df["target"] == 1][["session_id", "user_client_id", "sku"]].drop_duplicates()
     hits_df = draft_df.merge(actual_df, on=["session_id", "user_client_id", "sku"], how="inner")
 
@@ -387,7 +413,7 @@ def evaluate_predictions(
     rec = float((non_empty_act["hit_count"] / non_empty_act["actual_size"]).mean()) if len(non_empty_act) > 0 else 0.0
 
     sub_dup_rate = 0.0
-    if features_df is not None and "feat_sku_semantic_group" in features_df.columns:
+    if features_df is not None and {"sku", "feat_sku_semantic_group"}.issubset(features_df):
         sem_map = features_df[["session_id", "user_client_id", "sku", "feat_sku_semantic_group"]].drop_duplicates(["session_id", "user_client_id", "sku"])
         draft_sem = draft_df.merge(sem_map, on=["session_id", "user_client_id", "sku"], how="left")
         if len(draft_sem) > 0:
@@ -415,6 +441,8 @@ def evaluate_by_cohort(
     features_df: pd.DataFrame,
     *,
     sessions_df: pd.DataFrame | None = None,
+    sku_catalog_df: pd.DataFrame | None = None,
+    history_by_session: HistoryBySession | None = None,
 ) -> pd.DataFrame:
     """Без sessions_df признаки должны содержать число прошлых визитов для каждой сессии."""
     registry = features_df if sessions_df is None else sessions_df
@@ -433,7 +461,8 @@ def evaluate_by_cohort(
         p_sub = predictions_df.merge(c_keys, on=["session_id", "user_client_id"], how="inner")
         t_sub = actual_targets_df.merge(c_keys, on=["session_id", "user_client_id"], how="inner")
         f_sub = features_df.merge(c_keys, on=["session_id", "user_client_id"], how="inner")
-        m = evaluate_predictions(p_sub, t_sub, f_sub, sessions_df=c_keys)
+        m = evaluate_predictions(p_sub, t_sub, f_sub, sessions_df=c_keys, sku_catalog_df=sku_catalog_df,
+                                 history_by_session=history_by_session)
         rows.append({"cohort": cohort_name, "sessions": int(len(c_keys)), **m})
     return pd.DataFrame(rows)
 
@@ -465,16 +494,28 @@ def evaluate_unviewed(
     predictions_df: pd.DataFrame,
     actual_targets_df: pd.DataFrame,
     features_df: pd.DataFrame,
+    *,
+    sku_catalog_df: pd.DataFrame | None = None,
+    history_by_session: HistoryBySession | None = None,
 ) -> dict[str, float]:
     """Для всех покупок и предложений нужна история до визита, включая покупки вне топ-K."""
     validate_contract(predictions_df, "ranked_predictions_df")
     validate_contract(actual_targets_df, "session_targets")
+    draft = visible_draft(predictions_df, features_df, sku_catalog_df=sku_catalog_df,
+                          history_by_session=history_by_session)
+    return _unviewed_metrics(draft, actual_targets_df, features_df)
+
+
+def _unviewed_metrics(
+    draft: pd.DataFrame,
+    actual_targets_df: pd.DataFrame,
+    features_df: pd.DataFrame,
+) -> dict[str, float]:
     keys = [*_SESSION_KEY, "sku"]
     signals = ["is_new_item", "feat_u2s_view_count", "feat_u2s_search_hits"]
     if not set(keys + signals).issubset(features_df.columns):
         raise ValueError(f"В features_df нужны столбцы {keys + signals}.")
 
-    draft = predictions_df.loc[predictions_df["selected_for_draft"].eq(1)]
     purchases = actual_targets_df.loc[actual_targets_df["target"].eq(1)]
     required = pd.concat([draft[keys], purchases[keys]], ignore_index=True).drop_duplicates()
     history = required.merge(features_df[keys + signals].drop_duplicates(), on=keys, how="left")
@@ -512,23 +553,28 @@ def run_benchmark() -> pd.DataFrame:
     keys = [*_SESSION_KEY, "sku"]
     rows = []
     for stage in range(1, 9):
-        ranker = CartRanker(
-            model_type={1: "last_cart", 2: "time_decay"}.get(stage, "ml_boosting"),
-            sizing_strategy="fixed_k" if stage <= 3 else "dynamic_utility",
-            resolve_substitutes=stage >= 5,
-            include_exploration=stage >= 6,
-            include_collab=stage >= 7,
-            use_calibration=stage == 8,
-            use_cohort_thresholds=stage == 8,
-        ).fit(tr_split, va_split)
+        if stage == 1:
+            ranker = CartRanker(model_type="last_cart", sizing_strategy="fixed_k")
+        elif stage == 2:
+            ranker = CartRanker.time_decay()
+        else:
+            ranker = CartRanker(
+                sizing_strategy="fixed_k" if stage == 3 else "dynamic_utility",
+                resolve_substitutes=stage >= 5,
+                include_exploration=stage >= 6,
+                include_collab=stage >= 7,
+                use_calibration=stage == 8,
+                use_cohort_thresholds=stage == 8,
+            ).fit(tr_split, va_split)
         preds = ranker.predict_and_size(test_df, include_model_prob=True)
-        metrics = evaluate_predictions(preds, test_targets, test_df, sessions_df=visits)
-        draft = preds.loc[preds["selected_for_draft"].eq(1), keys]
-        hits = len(draft.merge(test_targets, on=keys))
+        _check_session_coverage(visits, preds, test_targets)
+        draft = visible_draft(preds, test_df)
+        metrics = _draft_metrics(draft, test_targets, test_df, visits)
+        hits = len(draft[keys].merge(test_targets, on=keys))
         rows.append({
             "stage": stage, **metrics,
             "missed": len(test_targets) - hits, "extra": len(draft) - hits,
-            **evaluate_unviewed(preds, test_targets, test_df),
+            **_unviewed_metrics(draft, test_targets, test_df),
             "brier": compute_calibration_stats(preds, test_df)["brier"],
         })
     return pd.DataFrame(rows)

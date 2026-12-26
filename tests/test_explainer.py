@@ -5,7 +5,7 @@ import pandas as pd
 from pandas.testing import assert_frame_equal
 
 from src.contracts import CONTRACT_SCHEMAS
-from src.explainer import CartExplainer
+from src.explainer import CartExplainer, visible_draft
 
 
 class CartExplainerTest(unittest.TestCase):
@@ -184,6 +184,26 @@ class CartExplainerTest(unittest.TestCase):
             with self.subTest(columns=signals.columns):
                 result = explainer.format_cart_output(ranked, signals, catalog)
                 self.assertEqual([item["sku"] for item in result["draft"]], [102, 101])
+
+    def test_offline_draft_respects_optional_semantics_and_history(self) -> None:
+        ranked, features, catalog = self._milk_pair()
+        history = {(11, 42): [[{"sku": sku, "qty": 1}] for sku in (101, 102, 101)]}
+        no_group = features.drop(columns="feat_sku_semantic_group")
+        no_rates = no_group.drop(columns="feat_u2s_category_cooccurrence")
+        same = catalog.assign(semantic_signature=["Молоко  3.2", "молоко 3.2"])
+        for signals, products, past, expected in (
+            (None, None, None, [101, 102]),
+            (features.assign(feat_sku_category_id=[1, 2]), None, None, [101, 102]),
+            (features.assign(is_new_item=[1, 0]), None, None, [101, 102]),
+            (features, catalog.assign(semantic_signature=["3.2", "1.5"]), None, [101, 102]),
+            (no_group, None, None, [101, 102]),
+            (no_group, same, None, [102]),
+            (no_rates, same, None, [101, 102]),
+            (no_rates, same, history, [102]),
+        ):
+            with self.subTest(expected=expected, history=past):
+                draft = visible_draft(ranked, signals, sku_catalog_df=products, history_by_session=past)
+                self.assertEqual(sorted(draft["sku"]), expected)
 
     def test_stronger_alternative_cannot_split_a_joint_purchase(self) -> None:
         """Лидер группы не вытесняет пару, которую покупали вместе."""

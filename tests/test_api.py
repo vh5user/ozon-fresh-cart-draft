@@ -138,6 +138,52 @@ class DemoApiTests(unittest.TestCase):
         self.assertIn("молоко", json.loads(body)[0]["sku_name"].lower())
         self.assertEqual(json.loads(self.get("/api/catalog/search?q=xyz")[2]), [])
 
+    def test_demo_egg_search_accepts_zero_and_letter_o(self) -> None:
+        """Оба написания категории находят те же три карточки из профиля."""
+        profile = self.write_profile()
+        cards = [
+            {"sku": 96996, "sku_name": "Яйца куриные отборные СО 10 шт, Ozon fresh", "category": "Яйца"},
+            {"sku": 130073, "sku_name": "Яйца куриные 10 шт, Ozon fresh, отборные СО, коричневые", "category": "Яйца"},
+            {"sku": 164779, "sku_name": "Яйца куриные СО, 10 шт, Волжанин", "category": "Яйца"},
+        ]
+        profile["visits"][0]["items"] = [dict(card, qty=1) for card in cards]
+        self.personas_path.write_text(json.dumps([profile]), encoding="utf-8")
+        for query in ("яйца СО", "яйца С0"):
+            status, headers, body = self.get("/api/catalog/search?q=" + quote(query))
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["x-catalog-source"], "demo")
+            self.assertEqual(json.loads(body), cards)
+        self.assertEqual(json.loads(self.get("/api/catalog/search?q=96996")[2]), cards[:1])
+
+    def test_demo_search_includes_unique_products_from_all_profiles(self) -> None:
+        """Удаленную из корзины позицию можно найти по названию или точному SKU."""
+        first = self.write_profile()
+        second = self.write_profile(persona_id="q", user_client_id=2)
+        second["visits"][2]["items"].append({"sku": 8801, "qty": 1, "sku_name": "Груша", "category": "Фрукты"})
+        self.personas_path.write_text(json.dumps([first, second]), encoding="utf-8")
+        _, state = self.post("init", {"persona_id": "p", "visit_index": 2})
+        card = next(row for row in state["draft"] if row["sku"] == 801)
+        for query in (card["sku_name"], "801"):
+            status, headers, body = self.get("/api/catalog/search?q=" + quote(query))
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["x-catalog-source"], "demo")
+            matches = json.loads(body)
+            self.assertTrue(matches, query)
+            self.assertEqual(matches[0], {"sku": 801, "sku_name": "Ананас", "category": "Фрукты"})
+            self.assertEqual(sum(row["sku"] == 801 for row in matches), 1)
+        self.assertEqual(json.loads(self.get("/api/catalog/search?q=8801")[2]),
+                         [{"sku": 8801, "sku_name": "Груша", "category": "Фрукты"}])
+        _, cold = self.post("init", {})
+        self.assertEqual({row["sku"] for row in cold["explore"]}, {101, 102, 201, 202, 203, 301, 302})
+
+    def test_demo_search_falls_back_when_profiles_are_broken(self) -> None:
+        """Ошибки файла профилей не ломают поиск и ручную покупку базовых товаров."""
+        self.personas_path.write_text("[", encoding="utf-8")
+        self.assertEqual(json.loads(self.get("/api/catalog/search?q=101")[2])[0]["sku_name"], "Молоко 3,2%")
+        _, cold = self.post("init", {})
+        self.post("purchase", {"playground_session_id": cold["playground_session_id"], "days_passed": 1,
+                               "items": [{"sku": 101, "qty": 1}]})
+
     def test_invalid_catalog_does_not_enable_demo(self) -> None:
         """Поврежденный каталог дает ошибку загрузки."""
         self.personas_path.with_name("sku_catalog_clean.parquet").write_bytes(b"bad")
@@ -291,6 +337,9 @@ class DemoApiTests(unittest.TestCase):
         _, state = self.post("init", {"persona_id": "p", "visit_index": 2})
         self.assertEqual([(row["sku_name"], row["category"]) for row in state["draft"]],
                          [("Ананас 1 кг", "Тропические")])
+        self.assertEqual(json.loads(self.get("/api/catalog/search?q=802")[2]), [])
+        self.post("purchase", {"playground_session_id": state["playground_session_id"], "days_passed": 1,
+                               "items": [{"sku": 802, "qty": 1}]}, 422)
 
     def get_presets(self) -> dict[str, dict]:
         """Проверяет публичную схему пресетов и уникальность идентификаторов."""
@@ -348,8 +397,8 @@ class DemoApiTests(unittest.TestCase):
             }} for i, (sku, name) in enumerate(((tea_sku, "Чай"), (902, "Кофе")), 1)
         ]
 
-    def test_profile_presets_keep_unknown_additions_private(self) -> None:
-        """Покупка U1 открывает добавку только ее сессии, без доступа к будущим визитам."""
+    def test_profile_presets_recommend_only_purchased_additions(self) -> None:
+        """Добавка доступна вручную, в рекомендации она попадает после покупки."""
         additions = self.profile_additions()
         profile = self.write_profile(demo_presets=[
             {"preset_id": "cold", "title": "Новый пользователь", "init": {}}, *additions,
@@ -370,13 +419,47 @@ class DemoApiTests(unittest.TestCase):
         self.assertEqual((cards[901]["sku_name"], cards[901]["category"]), ("Чай", "Без категории"))
         order = {"playground_session_id": first["playground_session_id"], "expected_visit_number": 3,
                  "days_passed": 1, "items": [{"sku": 901, "qty": 2}]}
-        for sku in (802, 803, 902, 999):
-            self.post("purchase", {**order, "items": [{"sku": sku, "qty": 1}]}, 422)
-        self.post("purchase", {**order, "playground_session_id": normal["playground_session_id"],
-                               "expected_visit_number": 2}, 422)
+        self.post("purchase", {**order, "items": [{"sku": 999, "qty": 1}]}, 422)
+        _, manual = self.post("purchase", {**order, "playground_session_id": normal["playground_session_id"],
+                                           "expected_visit_number": 2})
+        manual_cards = {row["sku"]: row["sku_name"] for row in manual["draft"] + manual["explore"]}
+        self.assertEqual(manual_cards[901], "Чай")
         _, after = self.post("purchase", order)
         self.assertEqual(after["visit_number"], 4)
         self.assertEqual(self.post("purchase", order)[1], after)
+
+    def test_manual_demo_purchase_uses_search_metadata(self) -> None:
+        """Карточки из будущего визита и пресета сохраняются при ручной покупке."""
+        additions = self.profile_additions()
+        additions[1]["title"] = "База + Вода газированная Рычал-Су, 1 л"
+        self.write_profile(demo_presets=additions)
+        _, start = self.post("init", {"persona_id": "p", "visit_index": 2})
+        self.assertTrue({803, 901, 902}.isdisjoint(row["sku"] for row in start["draft"] + start["explore"]))
+        expected = {803: ("Кефир", "Молочное"), 902: ("Вода газированная Рычал-Су, 1 л", "Газированная")}
+        items = []
+        for sku, (name, category) in expected.items():
+            for query in (name, str(sku)):
+                matches = json.loads(self.get("/api/catalog/search?q=" + quote(query))[2])
+                self.assertEqual(matches, [{"sku": sku, "sku_name": name, "category": category}])
+            items.append({"sku": sku, "qty": 1})
+        _, later = self.post("purchase", {"playground_session_id": start["playground_session_id"],
+                                          "days_passed": 7, "items": items})
+        cards = {row["sku"]: (row["sku_name"], row["category"]) for row in later["draft"] + later["explore"]}
+        for sku, product in expected.items():
+            self.assertEqual(cards[sku], product)
+        self.assertTrue({802, 901}.isdisjoint(cards))
+
+    def test_demo_search_skips_broken_cards_and_invalid_additions(self) -> None:
+        """Некорректный Unicode и неполная пара добавок не мешают искать остальные позиции."""
+        visits = self.write_profile()["visits"]
+        visits[2]["items"][0]["sku_name"] = "\ud800"
+        self.write_profile(visits=visits, demo_presets=self.profile_additions()[:1])
+        for sku in (901, 803):
+            status, _, body = self.get(f"/api/catalog/search?q={sku}")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), [])
+        self.assertEqual(json.loads(self.get("/api/catalog/search?q=801")[2]),
+                         [{"sku": 801, "sku_name": "Ананас", "category": "Фрукты"}])
 
     def test_demo_additions_keep_categories_after_purchase(self) -> None:
         """Без parquet подписи двух добавок остаются в пределах их сессий."""

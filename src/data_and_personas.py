@@ -18,6 +18,8 @@ ACTIONS = {"click", "favorite", "search", "to_cart", "view"}
 EVENT_COLUMNS = ["user_client_id", "timestamp", "action_family", "action_type", "search_query", "sku", "is_cart_add"]
 KEYS = ["session_id", "user_client_id"]
 SESSION_GAP_MINUTES = 60
+_EGG_NAME = re.compile(r"\bяйц[ао]\b")
+_EGG_GRADE = re.compile(r"\b[cс][оo0]\b")
 
 
 def _normalized_text(value: object) -> str:
@@ -41,10 +43,10 @@ def _semantic_text(value: object) -> str:
     text = re.sub(r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(кг|мл|г|л)\b", measure, text)
     text = re.sub(r"(?<=\d),(?=\d)", ".", text)
     text = re.sub(r"(\d)\s*шт(?:ук[аи]?)?\b", r"\1 шт", text)
-    if re.search(r"\bяйц[ао]\b", text):
+    if _EGG_NAME.search(text):
         text = re.sub(r"\bяйцо\b", "яйца", text)
         text = re.sub(r"\b(курин|перепелин)ое\b", r"\1ые", text)
-        text = re.sub(r"\b[cс][оo0]\b", "с0", text)
+        text = _EGG_GRADE.sub("с0", text)
         text = re.sub(r"\bc([12])\b", r"с\1", text)
     return " ".join(re.findall(r"\d+(?:\.\d+)?\s*%|[\w]+(?:[.\-/][\w]+)*|[+×]", text)).replace(" %", "%")
 
@@ -499,7 +501,16 @@ class CatalogSearcher:
 
     @staticmethod
     def _normalize(values: pd.Series) -> pd.Series:
-        return values.astype("string").fillna("").str.casefold().str.replace("ё", "е", regex=False).str.replace(r"\s+", " ", regex=True).str.strip()
+        text = (values.astype("string").fillna("").str.casefold().str.replace("ё", "е", regex=False)
+                .str.replace(r"\s+", " ", regex=True).str.strip())
+        # Уравниваем СО и С0 только в обозначении категории яиц. Границы слов
+        # проверяем в Python, чтобы они учитывали кириллицу и при хранении в PyArrow.
+        eggs = text.str.contains("яйц", regex=False)
+        if eggs.any():
+            text.loc[eggs] = text.loc[eggs].map(
+                lambda value: _EGG_GRADE.sub("с0", value) if _EGG_NAME.search(value) else value
+            )
+        return text
 
     def search(self, query: str, limit: int = 20) -> list[dict]:
         """Возвращает JSON-совместимые sku/sku_name/category; приоритет точному SKU и названию."""
@@ -510,10 +521,23 @@ class CatalogSearcher:
             return []
         # Длинный фрагмент обычно сильнее сужает выдачу по полному справочнику.
         matches = self.index
-        for word in sorted(set(text.split()), key=lambda word: (-len(word), word)):
-            matches = matches.loc[matches.str.contains(word, regex=False)]
+        words = text.split()
+        for word in sorted(set(words), key=lambda word: (-len(word), word)):
+            if word == "с0" and _EGG_NAME.search(text):
+                # Код серии вроде «С01» не обозначает категорию яиц.
+                found = matches.map(lambda value: _EGG_GRADE.search(value) is not None)
+            else:
+                found = matches.str.contains(word, regex=False)
+            # Без прямых совпадений пробуем именительный падеж («колбасу», «колбаса»).
+            if not found.any() and re.fullmatch(r"[а-я]{3,}[ую]", word):
+                noun = word[:-1] + ("а" if word.endswith("у") else "я")
+                # У PyArrow границы слова по умолчанию учитывают только ASCII.
+                found = matches.str.contains(rf"(?:^|[^а-я]){noun}(?:$|[^а-я])", regex=True)
+                words = [noun if part == word else part for part in words]
+            matches = matches.loc[found]
             if matches.empty:
                 return []
+        text = " ".join(words)
         found = self.catalog.loc[matches.index, ["sku", "sku_name", "category"]].copy()
         found["priority"] = (found["sku"].astype(str).eq(text).astype(int) * 3
                              + self.names.loc[matches.index].eq(text).astype(int) * 2

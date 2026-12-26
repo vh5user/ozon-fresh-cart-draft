@@ -754,8 +754,10 @@ function comparisonCard(label, products, result, days) {
 
 async function compareVisits(byDays) {
   const profile = await regularProfile();
-  const first = (await profileStep(profile, 0)).data;
-  const second = (await profileStep(profile, 0)).data;
+  // Для сравнения интервалов нужна хотя бы одна покупка до общей базы.
+  const position = byDays ? 1 : 0;
+  const first = (await profileStep(profile, position)).data;
+  const second = (await profileStep(profile, position)).data;
   const pool = [...first.draft, ...first.explore];
   const minimum = byDays ? 2 : 3;
   if (pool.length < minimum) throw new Error("Для сравнения в выдаче недостаточно разных товаров.");
